@@ -1,0 +1,1534 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>DFW Wildlife Vault</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <script src="https://cdn.jsdelivr.net/pyodide/v0.27.6/full/pyodide.js"></script>
+</head>
+<body class="p-4 max-w-6xl mx-auto font-sans text-sm">
+
+  <header class="border-b pb-2 mb-4 flex flex-wrap justify-between items-baseline gap-2">
+    <div>
+      <h1 class="text-lg font-bold">DFW Wildlife Vault</h1>
+      <p class="text-xs">North Texas Animalia Catalogue (Plants Excluded)</p>
+    </div>
+    <div class="flex flex-wrap gap-3 text-xs">
+      <span>Species: <strong id="stat-species">0</strong></span>
+      <span>Images: <strong id="stat-images">0</strong></span>
+      <span>Stored: <strong id="stat-disk">0 MB</strong></span>
+      <span id="py-badge">[Loading Pyodide...]</span>
+    </div>
+  </header>
+
+  <main class="space-y-4">
+    <section class="border p-3 space-y-3">
+      <!-- Storage & Export Row -->
+      <div class="flex flex-wrap justify-between items-center gap-2 border-b pb-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <button id="btn-link-folder" onclick="linkDiskFolder()" class="border px-2 py-1">Link Disk Folder</button>
+          <span id="disk-folder-status" class="text-xs">Storage: IndexedDB</span>
+        </div>
+        <div class="flex flex-wrap gap-2">
+          <button onclick="exportCsv()" id="btn-export-csv" disabled class="border px-2 py-1 disabled:opacity-40">Export CSV</button>
+          <button onclick="exportSqlite()" id="btn-export-db" disabled class="border px-2 py-1 disabled:opacity-40">Export SQLite</button>
+          <button onclick="resetFirehoseCursor()" id="btn-reset-cursor" disabled class="border px-2 py-1 disabled:opacity-40">Reset Cursor</button>
+          <button onclick="clearVault()" id="btn-clear-db" disabled class="border px-2 py-1 disabled:opacity-40">Clear Vault</button>
+        </div>
+      </div>
+
+      <!-- Primary Sync Parameters -->
+      <div class="flex flex-wrap justify-between items-center gap-2">
+        <div class="flex flex-wrap items-center gap-2">
+          <label>Mode:
+            <select id="sync-mode" class="border p-1">
+              <option value="balanced">Balanced (N/species)</option>
+              <option value="firehose">Firehose (All obs)</option>
+              <option value="both">Both</option>
+            </select>
+          </label>
+          <label>Per species:
+            <input id="sync-per-species" type="number" value="8" min="1" max="200" class="border p-1 w-16" />
+          </label>
+          <label>Size:
+            <select id="sync-size" class="border p-1">
+              <option value="square">square (75px)</option>
+              <option value="small">small (240px)</option>
+              <option value="medium" selected>medium (500px)</option>
+              <option value="large">large (1024px)</option>
+              <option value="original">original (2048px)</option>
+            </select>
+          </label>
+          <label>Workers:
+            <input id="sync-workers" type="number" value="16" min="1" max="48" class="border p-1 w-14" />
+          </label>
+          <label>
+            <input id="sync-s3-only" type="checkbox" checked /> S3 only (CORS)
+          </label>
+        </div>
+
+        <div class="flex gap-2">
+          <button id="btn-start" onclick="startSync()" disabled class="border px-3 py-1 font-medium disabled:opacity-40">Start Sync</button>
+          <button id="btn-stop" onclick="stopSync()" disabled class="border px-3 py-1 disabled:opacity-40">Stop</button>
+        </div>
+      </div>
+
+      <!-- Advanced Parameters -->
+      <details class="border-t pt-2 text-xs space-y-2">
+        <summary class="cursor-pointer font-medium">More Options &amp; Parameters</summary>
+        <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
+
+          <!-- Observation & Taxon Filters -->
+          <div class="border p-2 space-y-2">
+            <div class="font-bold">Taxonomic &amp; Observation Filters</div>
+            <div class="flex flex-wrap gap-2">
+              <label>Quality:
+                <select id="opt-quality" class="border p-1">
+                  <option value="research" selected>Research Grade</option>
+                  <option value="research,needs_id">Research + Needs ID</option>
+                  <option value="any">All Verifiable</option>
+                </select>
+              </label>
+              <label>Rank:
+                <select id="opt-rank" class="border p-1">
+                  <option value="species" selected>Species</option>
+                  <option value="species,subspecies">Species + Subspecies</option>
+                  <option value="all">Any Rank</option>
+                </select>
+              </label>
+              <label>Origin:
+                <select id="opt-origin" class="border p-1">
+                  <option value="all" selected>All</option>
+                  <option value="native">Native Only</option>
+                  <option value="threatened">Threatened Only</option>
+                  <option value="endemic">Endemic Only</option>
+                </select>
+              </label>
+              <label>Obs Sort:
+                <select id="opt-order-by" class="border p-1">
+                  <option value="votes" selected>Votes (Best)</option>
+                  <option value="observed_on">Observed Date</option>
+                  <option value="id">Upload ID</option>
+                </select>
+              </label>
+            </div>
+            <div class="flex flex-wrap gap-2 items-center">
+              <label>Date From: <input id="opt-date-from" type="date" class="border p-1" /></label>
+              <label>To: <input id="opt-date-to" type="date" class="border p-1" /></label>
+              <label><input id="opt-exclude-captive" type="checkbox" checked /> Exclude captive</label>
+            </div>
+            <div>
+              <div class="mb-1">Animalia Groups:</div>
+              <div id="opt-iconic-list" class="flex flex-wrap gap-2">
+                <label><input type="checkbox" value="Aves" checked /> Aves</label>
+                <label><input type="checkbox" value="Mammalia" checked /> Mammalia</label>
+                <label><input type="checkbox" value="Reptilia" checked /> Reptilia</label>
+                <label><input type="checkbox" value="Amphibia" checked /> Amphibia</label>
+                <label><input type="checkbox" value="Actinopterygii" checked /> Fish</label>
+                <label><input type="checkbox" value="Insecta" checked /> Insecta</label>
+                <label><input type="checkbox" value="Arachnida" checked /> Arachnida</label>
+                <label><input type="checkbox" value="Mollusca" checked /> Mollusca</label>
+                <label><input type="checkbox" value="Animalia" checked /> Other</label>
+              </div>
+            </div>
+          </div>
+
+          <!-- Geography & Crawler Tuning -->
+          <div class="border p-2 space-y-2">
+            <div class="font-bold">Geography &amp; Crawler Limits</div>
+            <div class="flex flex-wrap gap-2 items-center">
+              <label>Geo Mode:
+                <select id="opt-geo-mode" class="border p-1" onchange="toggleGeoMode()">
+                  <option value="counties" selected>DFW Counties</option>
+                  <option value="bbox">Bounding Box</option>
+                </select>
+              </label>
+              <label>License:
+                <select id="opt-license" class="border p-1">
+                  <option value="all" selected>Any License</option>
+                  <option value="cc">Creative Commons Only</option>
+                  <option value="commercial">Commercial-OK (CC0/BY/BY-SA)</option>
+                </select>
+              </label>
+            </div>
+
+            <div id="geo-counties-box" class="flex flex-wrap gap-2">
+              <label><input type="checkbox" value="Dallas County, TX" checked /> Dallas</label>
+              <label><input type="checkbox" value="Tarrant County, TX" checked /> Tarrant</label>
+              <label><input type="checkbox" value="Collin County, TX" checked /> Collin</label>
+              <label><input type="checkbox" value="Denton County, TX" checked /> Denton</label>
+              <label><input type="checkbox" value="Rockwall County, TX" checked /> Rockwall</label>
+              <label><input type="checkbox" value="Kaufman County, TX" checked /> Kaufman</label>
+              <label><input type="checkbox" value="Ellis County, TX" checked /> Ellis</label>
+              <label><input type="checkbox" value="Johnson County, TX" checked /> Johnson</label>
+              <label><input type="checkbox" value="Parker County, TX" checked /> Parker</label>
+              <label><input type="checkbox" value="Wise County, TX" checked /> Wise</label>
+              <label><input type="checkbox" value="Hunt County, TX" checked /> Hunt</label>
+            </div>
+
+            <div id="geo-bbox-box" class="hidden flex-wrap gap-2">
+              <label>SW Lat: <input id="bbox-swlat" type="number" step="0.01" value="32.15" class="border p-1 w-16" /></label>
+              <label>SW Lng: <input id="bbox-swlng" type="number" step="0.01" value="-98.05" class="border p-1 w-20" /></label>
+              <label>NE Lat: <input id="bbox-nelat" type="number" step="0.01" value="33.50" class="border p-1 w-16" /></label>
+              <label>NE Lng: <input id="bbox-nelng" type="number" step="0.01" value="-96.05" class="border p-1 w-20" /></label>
+            </div>
+
+            <div class="flex flex-wrap gap-2 items-center pt-1">
+              <label>API req/s: <input id="opt-rate" type="number" step="0.05" min="0.2" max="1.2" value="0.85" class="border p-1 w-16" /></label>
+              <label>Retries: <input id="opt-retries" type="number" min="0" max="5" value="2" class="border p-1 w-12" /></label>
+              <label>Firehose pages: <input id="opt-firehose-pages" type="number" min="1" max="2000" value="200" class="border p-1 w-16" /></label>
+              <label>Session img cap (0=none): <input id="opt-max-images" type="number" min="0" value="0" class="border p-1 w-20" /></label>
+            </div>
+
+            <div class="flex flex-wrap gap-3">
+              <label><input id="opt-skip-catalogue" type="checkbox" /> Skip species catalogue refresh</label>
+              <label><input id="opt-reharvest" type="checkbox" /> Re-harvest already synced species</label>
+            </div>
+          </div>
+        </div>
+      </details>
+
+      <!-- Progress -->
+      <div class="w-full border h-2">
+        <div id="progress-bar" class="bg-black h-2" style="width: 0%"></div>
+      </div>
+      <div id="sync-status" class="text-xs font-mono truncate">Initializing Pyodide...</div>
+    </section>
+
+    <!-- Search, Filter & Sort -->
+    <section class="flex flex-wrap items-center gap-2">
+      <input id="search-input" type="text" placeholder="Search common or scientific name..." class="border p-1.5 flex-1 min-w-[200px]" />
+      <select id="taxon-filter" class="border p-1.5">
+        <option value="ALL">All Animalia</option>
+        <option value="Aves">Aves (Birds)</option>
+        <option value="Mammalia">Mammalia (Mammals)</option>
+        <option value="Reptilia">Reptiles (Reptilia)</option>
+        <option value="Amphibia">Amphibia (Amphibians)</option>
+        <option value="Actinopterygii">Actinopterygii (Fish)</option>
+        <option value="Insecta">Insecta (Insects)</option>
+        <option value="Arachnida">Arachnida (Arachnids)</option>
+        <option value="Mollusca">Mollusca (Mollusks)</option>
+        <option value="Animalia">Other Animalia</option>
+      </select>
+      <select id="sort-filter" class="border p-1.5">
+        <option value="obs_desc">Sort: Most Observed</option>
+        <option value="saved_desc">Sort: Most Saved</option>
+        <option value="common_asc">Sort: Common Name</option>
+        <option value="sci_asc">Sort: Scientific Name</option>
+      </select>
+      <select id="page-size-filter" class="border p-1.5">
+        <option value="24">24 / page</option>
+        <option value="48" selected>48 / page</option>
+        <option value="96">96 / page</option>
+        <option value="192">192 / page</option>
+      </select>
+      <label><input id="only-local" type="checkbox" /> Persisted images only</label>
+    </section>
+
+    <section id="species-grid" class="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 gap-3"></section>
+    <p id="empty-state" class="hidden py-8 text-center">No wildlife catalogued yet. Click Start Sync.</p>
+
+    <div class="flex justify-center items-center gap-3 py-2">
+      <button id="btn-prev" onclick="changePage(-1)" disabled class="border px-2 py-1 disabled:opacity-40">Prev</button>
+      <span id="page-info" class="text-xs">Page 1</span>
+      <button id="btn-next" onclick="changePage(1)" disabled class="border px-2 py-1 disabled:opacity-40">Next</button>
+    </div>
+  </main>
+
+  <div id="detail-modal" class="fixed inset-0 bg-black/50 hidden items-center justify-center p-4 z-50"
+       onclick="if(event.target === this) closeModal()">
+    <div class="bg-white border p-4 max-w-4xl w-full max-h-[90vh] overflow-y-auto space-y-3">
+      <div class="flex justify-between items-start border-b pb-2">
+        <div>
+          <h2 id="modal-common" class="text-base font-bold"></h2>
+          <p id="modal-sci" class="text-xs italic"></p>
+        </div>
+        <button onclick="closeModal()" class="border px-2 py-0.5">Close</button>
+      </div>
+      <div id="modal-meta" class="text-xs flex flex-wrap gap-3"></div>
+      <div id="modal-gallery" class="grid grid-cols-2 sm:grid-cols-3 gap-2"></div>
+    </div>
+  </div>
+
+  <script type="text/plain" id="py-engine">
+import asyncio
+import json
+import re
+import sqlite3
+import time
+from pathlib import Path
+from urllib.parse import urlencode
+import js
+from pyodide.ffi import to_js
+from pyodide.http import pyfetch
+
+DB_FILE = Path("/tmp/dfw_wildlife.db")
+INAT_API_BASE = "https://api.inaturalist.org/v1"
+ANIMALIA_TAXON_ID = 1
+
+ANIMAL_ICONIC_TAXA = [
+    "Aves",
+    "Mammalia",
+    "Reptilia",
+    "Amphibia",
+    "Actinopterygii",
+    "Insecta",
+    "Arachnida",
+    "Mollusca",
+    "Animalia",
+]
+
+DFW_COUNTIES = [
+    "Dallas County, TX",
+    "Tarrant County, TX",
+    "Collin County, TX",
+    "Denton County, TX",
+    "Rockwall County, TX",
+    "Kaufman County, TX",
+    "Ellis County, TX",
+    "Johnson County, TX",
+    "Parker County, TX",
+    "Wise County, TX",
+    "Hunt County, TX",
+]
+
+DFW_BBOX = {
+    "swlat": 32.15,
+    "swlng": -98.05,
+    "nelat": 33.50,
+    "nelng": -96.05,
+}
+
+SIZE_PATTERN = re.compile(r"/(square|thumb|small|medium|large|original)(\.\w+)")
+SLUG_RE = re.compile(r"[^a-z0-9]+")
+
+
+def slugify(text: str) -> str:
+    return SLUG_RE.sub("_", text.lower()).strip("_") or "unknown"
+
+
+def rewrite_photo_url(url: str, target_size: str) -> tuple[str, str]:
+    match = SIZE_PATTERN.search(url)
+    ext = match.group(2).lstrip(".").lower() if match else "jpg"
+    if ext == "jpeg":
+        ext = "jpg"
+    new_url = SIZE_PATTERN.sub(rf"/{target_size}\2", url, count=1) if match else url
+    return new_url, ext
+
+
+SCHEMA_SQL = """
+PRAGMA journal_mode = DELETE;
+PRAGMA synchronous = NORMAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE IF NOT EXISTS places (
+    place_id INTEGER PRIMARY KEY,
+    query_label TEXT,
+    name TEXT NOT NULL,
+    display_name TEXT NOT NULL,
+    place_type INTEGER
+);
+
+CREATE TABLE IF NOT EXISTS species (
+    taxon_id INTEGER PRIMARY KEY,
+    scientific_name TEXT NOT NULL,
+    common_name TEXT,
+    iconic_taxon TEXT NOT NULL,
+    rank TEXT,
+    observation_count INTEGER DEFAULT 0,
+    wikipedia_url TEXT,
+    default_photo_url TEXT,
+    images_harvested INTEGER DEFAULT 0,
+    last_synced_at TEXT DEFAULT (datetime('now'))
+);
+
+CREATE INDEX IF NOT EXISTS idx_species_iconic ON species(iconic_taxon);
+CREATE INDEX IF NOT EXISTS idx_species_obs_count ON species(observation_count DESC);
+
+CREATE TABLE IF NOT EXISTS images (
+    photo_id INTEGER PRIMARY KEY,
+    observation_id INTEGER NOT NULL,
+    taxon_id INTEGER NOT NULL,
+    iconic_taxon TEXT NOT NULL,
+    source_url TEXT NOT NULL,
+    size TEXT NOT NULL,
+    extension TEXT NOT NULL,
+    rel_path TEXT,
+    license_code TEXT,
+    attribution TEXT,
+    width INTEGER,
+    height INTEGER,
+    file_size_bytes INTEGER DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    retries INTEGER NOT NULL DEFAULT 0,
+    error_message TEXT,
+    created_at TEXT DEFAULT (datetime('now')),
+    downloaded_at TEXT,
+    FOREIGN KEY (taxon_id) REFERENCES species(taxon_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_images_status ON images(status);
+CREATE INDEX IF NOT EXISTS idx_images_taxon ON images(taxon_id, status);
+
+CREATE TABLE IF NOT EXISTS sync_state (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL,
+    updated_at TEXT DEFAULT (datetime('now'))
+);
+"""
+
+
+class AsyncRateLimiter:
+    def __init__(self, rate_per_sec: float = 0.85):
+        self.interval = 1.0 / max(0.1, rate_per_sec)
+        self._lock = asyncio.Lock()
+        self._next_allowed = 0.0
+
+    async def acquire(self) -> None:
+        async with self._lock:
+            now = time.monotonic()
+            if now < self._next_allowed:
+                await asyncio.sleep(self._next_allowed - now)
+                now = time.monotonic()
+            self._next_allowed = max(now, self._next_allowed) + self.interval
+
+
+class WildlifeVault:
+    def __init__(self):
+        self.conn: sqlite3.Connection | None = None
+        self.limiter = AsyncRateLimiter(0.85)
+        self.running = False
+        self.stop_requested = False
+        self.status = {
+            "running": False,
+            "phase": "idle",
+            "message": "Ready",
+            "species_discovered": 0,
+            "images_queued": 0,
+            "images_downloaded": 0,
+            "images_cors_skipped": 0,
+            "images_failed": 0,
+            "bytes_downloaded": 0,
+        }
+
+    def init_db(self, existing_bytes=None) -> None:
+        if self.conn:
+            self.conn.close()
+        if existing_bytes is not None and len(existing_bytes) > 0:
+            DB_FILE.write_bytes(bytes(existing_bytes))
+        self.conn = sqlite3.connect(DB_FILE)
+        self.conn.row_factory = sqlite3.Row
+        self.conn.executescript(SCHEMA_SQL)
+        cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(places)").fetchall()]
+        if "query_label" not in cols:
+            self.conn.execute("ALTER TABLE places ADD COLUMN query_label TEXT")
+        self.conn.execute("UPDATE images SET status = 'pending' WHERE status = 'downloading'")
+        self.conn.commit()
+
+    async def persist_db(self) -> None:
+        if not self.conn:
+            return
+        self.conn.commit()
+        raw = DB_FILE.read_bytes()
+        await js.VaultStorage.saveSqliteBytes(to_js(raw))
+
+    def get_db_bytes(self):
+        if self.conn:
+            self.conn.commit()
+        return to_js(DB_FILE.read_bytes())
+
+    def get_state(self, key: str, default: str = "") -> str:
+        row = self.conn.execute("SELECT value FROM sync_state WHERE key = ?", (key,)).fetchone()
+        return row["value"] if row else default
+
+    def set_state(self, key: str, value: str) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO sync_state (key, value, updated_at)
+            VALUES (?, ?, datetime('now'))
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = datetime('now')
+            """,
+            (key, str(value)),
+        )
+        self.conn.commit()
+
+    async def reset_firehose_cursor(self) -> None:
+        self.set_state("firehose_id_above", "0")
+        await self.persist_db()
+
+    async def api_get(self, path: str, params: dict) -> dict:
+        qs = urlencode(params)
+        url = f"{INAT_API_BASE}{path}?{qs}"
+        backoff = 2.0
+        for attempt in range(6):
+            await self.limiter.acquire()
+            if self.stop_requested:
+                return {"results": [], "total_results": 0}
+            try:
+                resp = await pyfetch(url, method="GET", headers={"Accept": "application/json"})
+                if resp.status == 429:
+                    await asyncio.sleep(min(backoff * 2, 45.0))
+                    backoff = min(backoff * 2, 45.0)
+                    continue
+                if resp.status >= 500:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 30.0)
+                    continue
+                if resp.status >= 400:
+                    raise RuntimeError(f"iNat HTTP {resp.status}")
+                return await resp.json()
+            except Exception:
+                if attempt == 5:
+                    raise
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 30.0)
+        return {"results": [], "total_results": 0}
+
+    async def resolve_dfw_places(self, selected_counties: list[str]) -> list[int]:
+        target_counties = [c for c in selected_counties if c in DFW_COUNTIES] or DFW_COUNTIES
+        existing = self.conn.execute("SELECT place_id, query_label, display_name FROM places").fetchall()
+        by_label = {}
+        for r in existing:
+            if r["query_label"]:
+                by_label[r["query_label"]] = r["place_id"]
+
+        place_ids: list[int] = []
+        missing = []
+        for c in target_counties:
+            if c in by_label:
+                place_ids.append(by_label[c])
+            else:
+                missing.append(c)
+
+        for idx, county in enumerate(missing, start=1):
+            if self.stop_requested:
+                break
+            self.status["message"] = f"Resolving DFW county {idx}/{len(missing)}: {county}..."
+            self._push_status()
+            data = await self.api_get("/places/autocomplete", {"q": county, "per_page": 10})
+            results = data.get("results", [])
+            short = county.split(",")[0].strip().lower()
+            chosen = None
+            for p in results:
+                disp = (p.get("display_name") or "").lower()
+                if p.get("place_type") == 9 and short in disp and "tx" in disp:
+                    chosen = p
+                    break
+            if not chosen and results:
+                chosen = results[0]
+            if chosen:
+                place_ids.append(chosen["id"])
+                self.conn.execute(
+                    """
+                    INSERT OR REPLACE INTO places (place_id, query_label, name, display_name, place_type)
+                    VALUES (?, ?, ?, ?, ?)
+                    """,
+                    (
+                        chosen["id"],
+                        county,
+                        chosen.get("name", county),
+                        chosen.get("display_name", county),
+                        chosen.get("place_type"),
+                    ),
+                )
+        self.conn.commit()
+        return list(dict.fromkeys(place_ids))
+
+    def _upsert_species(self, rows: list[dict]) -> None:
+        if not rows:
+            return
+        self.conn.executemany(
+            """
+            INSERT INTO species (
+                taxon_id, scientific_name, common_name, iconic_taxon,
+                rank, observation_count, wikipedia_url, default_photo_url, last_synced_at
+            )
+            VALUES (
+                :taxon_id, :scientific_name, :common_name, :iconic_taxon,
+                :rank, :observation_count, :wikipedia_url, :default_photo_url, datetime('now')
+            )
+            ON CONFLICT(taxon_id) DO UPDATE SET
+                scientific_name = excluded.scientific_name,
+                common_name = COALESCE(excluded.common_name, species.common_name),
+                iconic_taxon = excluded.iconic_taxon,
+                rank = COALESCE(excluded.rank, species.rank),
+                observation_count = MAX(species.observation_count, excluded.observation_count),
+                wikipedia_url = COALESCE(excluded.wikipedia_url, species.wikipedia_url),
+                default_photo_url = COALESCE(excluded.default_photo_url, species.default_photo_url),
+                last_synced_at = datetime('now')
+            """,
+            rows,
+        )
+        self.conn.commit()
+
+    def _enqueue_images(self, rows: list[dict]) -> int:
+        if not rows:
+            return 0
+        cur = self.conn.executemany(
+            """
+            INSERT INTO images (
+                photo_id, observation_id, taxon_id, iconic_taxon,
+                source_url, size, extension, rel_path, license_code, attribution,
+                width, height, status
+            )
+            VALUES (
+                :photo_id, :observation_id, :taxon_id, :iconic_taxon,
+                :source_url, :size, :extension, :rel_path, :license_code, :attribution,
+                :width, :height, 'pending'
+            )
+            ON CONFLICT(photo_id) DO NOTHING
+            """,
+            rows,
+        )
+        self.conn.commit()
+        return cur.rowcount
+
+    def _extract_from_observations(
+        self,
+        observations: list[dict],
+        image_size: str,
+        s3_only: bool,
+        allowed_iconic: set[str],
+        license_filter: str = "all",
+        max_images: int | None = None,
+    ) -> tuple[list[dict], list[dict]]:
+        species_map = {}
+        img_rows = []
+        for obs in observations:
+            obs_id = obs["id"]
+            taxon = obs.get("taxon") or {}
+            tid = taxon.get("id")
+            if not tid:
+                continue
+            iconic = taxon.get("iconic_taxon_name") or "Animalia"
+            if iconic not in ANIMAL_ICONIC_TAXA or iconic not in allowed_iconic:
+                continue
+
+            sci_name = taxon.get("name", f"Taxon {tid}")
+            if tid not in species_map:
+                def_photo = taxon.get("default_photo") or {}
+                species_map[tid] = {
+                    "taxon_id": tid,
+                    "scientific_name": sci_name,
+                    "common_name": taxon.get("preferred_common_name"),
+                    "iconic_taxon": iconic,
+                    "rank": taxon.get("rank"),
+                    "observation_count": taxon.get("observations_count") or 0,
+                    "wikipedia_url": taxon.get("wikipedia_url"),
+                    "default_photo_url": def_photo.get("medium_url") or def_photo.get("url"),
+                }
+
+            for photo in obs.get("photos") or []:
+                if max_images is not None and len(img_rows) >= max_images:
+                    break
+                raw_url = photo.get("url")
+                pid = photo.get("id")
+                if not raw_url or not pid:
+                    continue
+                if s3_only and "inaturalist-open-data.s3.amazonaws.com" not in raw_url:
+                    continue
+
+                lic = photo.get("license_code") or ""
+                if license_filter == "cc" and not lic:
+                    continue
+                if license_filter == "commercial" and lic not in ("cc0", "cc-by", "cc-by-sa"):
+                    continue
+
+                dl_url, ext = rewrite_photo_url(raw_url, image_size)
+                dims = photo.get("original_dimensions") or {}
+                rel_path = f"{slugify(iconic)}/{tid}_{slugify(sci_name)[:50]}/{pid}_{image_size}.{ext}"
+                img_rows.append(
+                    {
+                        "photo_id": pid,
+                        "observation_id": obs_id,
+                        "taxon_id": tid,
+                        "iconic_taxon": iconic,
+                        "source_url": dl_url,
+                        "size": image_size,
+                        "extension": ext,
+                        "rel_path": rel_path,
+                        "license_code": lic or "all-rights-reserved",
+                        "attribution": photo.get("attribution") or "",
+                        "width": dims.get("width"),
+                        "height": dims.get("height"),
+                    }
+                )
+            if max_images is not None and len(img_rows) >= max_images:
+                break
+
+        return list(species_map.values()), img_rows
+
+    def _claim_pending_batch(self, limit: int = 32, max_retries: int = 2) -> list[dict]:
+        rows = self.conn.execute(
+            """
+            SELECT photo_id, taxon_id, source_url, extension, rel_path
+            FROM images
+            WHERE status = 'pending' OR (status = 'failed' AND retries < ?)
+            ORDER BY photo_id ASC
+            LIMIT ?
+            """,
+            (max_retries, limit),
+        ).fetchall()
+        items = [dict(r) for r in rows]
+        if items:
+            self.conn.executemany(
+                "UPDATE images SET status = 'downloading' WHERE photo_id = ?",
+                [(r["photo_id"],) for r in items],
+            )
+            self.conn.commit()
+        return items
+
+    def _push_status(self) -> None:
+        js.updateSyncUI(to_js(self.status, dict_converter=js.Object.fromEntries))
+
+    async def _download_worker(self, queue: asyncio.Queue) -> None:
+        while True:
+            item = await queue.get()
+            if item is None:
+                queue.task_done()
+                break
+            pid = item["photo_id"]
+            try:
+                if self.stop_requested:
+                    self.conn.execute("UPDATE images SET status = 'pending' WHERE photo_id = ?", (pid,))
+                    self.conn.commit()
+                    continue
+
+                resp = await pyfetch(item["source_url"], method="GET", mode="cors")
+                if resp.status >= 400:
+                    raise RuntimeError(f"HTTP {resp.status}")
+                raw = await resp.bytes()
+                if not raw:
+                    raise RuntimeError("Empty body")
+
+                mime = "image/png" if item["extension"] == "png" else "image/jpeg"
+                await js.VaultStorage.saveImage(
+                    pid,
+                    item["taxon_id"],
+                    to_js(raw),
+                    mime,
+                    item["rel_path"],
+                )
+                nbytes = len(raw)
+                self.conn.execute(
+                    """
+                    UPDATE images
+                    SET status = 'completed', file_size_bytes = ?, error_message = NULL, downloaded_at = datetime('now')
+                    WHERE photo_id = ?
+                    """,
+                    (nbytes, pid),
+                )
+                self.conn.commit()
+                self.status["images_downloaded"] += 1
+                self.status["bytes_downloaded"] += nbytes
+
+                if self.status["images_downloaded"] % 25 == 0:
+                    await self.persist_db()
+                    self._push_status()
+
+            except Exception as exc:
+                msg = str(exc)
+                if "Failed to fetch" in msg or "NetworkError" in msg or "CORS" in msg:
+                    self.conn.execute(
+                        "UPDATE images SET status = 'cors_skipped', error_message = ? WHERE photo_id = ?",
+                        (msg[:200], pid),
+                    )
+                    self.status["images_cors_skipped"] += 1
+                else:
+                    self.conn.execute(
+                        "UPDATE images SET status = 'failed', retries = retries + 1, error_message = ? WHERE photo_id = ?",
+                        (msg[:200], pid),
+                    )
+                    self.status["images_failed"] += 1
+                self.conn.commit()
+            finally:
+                queue.task_done()
+
+    async def _run_downloader(
+        self, producer_done: asyncio.Event, workers_count: int, max_retries: int
+    ) -> None:
+        q: asyncio.Queue = asyncio.Queue(maxsize=workers_count * 3)
+        workers = [asyncio.create_task(self._download_worker(q)) for _ in range(workers_count)]
+        try:
+            while not self.stop_requested:
+                batch = self._claim_pending_batch(limit=workers_count * 2, max_retries=max_retries)
+                if batch:
+                    for item in batch:
+                        if self.stop_requested:
+                            break
+                        await q.put(item)
+                else:
+                    if producer_done.is_set():
+                        break
+                    await asyncio.sleep(0.35)
+            await q.join()
+        finally:
+            for _ in workers:
+                await q.put(None)
+            await asyncio.gather(*workers, return_exceptions=True)
+
+    def _build_common_api_params(self, cfg: dict, geo: dict) -> dict:
+        params = {
+            "taxon_id": ANIMALIA_TAXON_ID,
+            "verifiable": "true",
+            **geo,
+        }
+        qg = cfg.get("quality_grade", "research")
+        if qg and qg != "any":
+            params["quality_grade"] = qg
+        rank = cfg.get("rank", "species")
+        if rank and rank != "all":
+            params["rank"] = rank
+        origin = cfg.get("origin_filter", "all")
+        if origin == "native":
+            params["native"] = "true"
+        elif origin == "threatened":
+            params["threatened"] = "true"
+        elif origin == "endemic":
+            params["endemic"] = "true"
+        if cfg.get("exclude_captive", True):
+            params["captive"] = "false"
+        if cfg.get("date_from"):
+            params["d1"] = cfg["date_from"]
+        if cfg.get("date_to"):
+            params["d2"] = cfg["date_to"]
+        return params
+
+    async def run_sync(self, config_json: str) -> None:
+        if self.running:
+            return
+        cfg = json.loads(config_json)
+        self.running = True
+        self.stop_requested = False
+        self.limiter = AsyncRateLimiter(float(cfg.get("rate_limit", 0.85)))
+
+        mode = cfg.get("mode", "balanced")
+        per_species = int(cfg.get("per_species", 8))
+        image_size = cfg.get("image_size", "medium")
+        workers = int(cfg.get("workers", 16))
+        s3_only = bool(cfg.get("s3_only", True))
+        max_retries = int(cfg.get("max_retries", 2))
+        max_firehose_pages = int(cfg.get("max_firehose_pages", 200))
+        max_session_images = int(cfg.get("max_session_images", 0))
+        license_filter = cfg.get("license_filter", "all")
+        obs_order_by = cfg.get("obs_order_by", "votes")
+        selected_iconic = [t for t in cfg.get("iconic_taxa", ANIMAL_ICONIC_TAXA) if t in ANIMAL_ICONIC_TAXA]
+        if not selected_iconic:
+            selected_iconic = list(ANIMAL_ICONIC_TAXA)
+        allowed_iconic_set = set(selected_iconic)
+
+        self.status = {
+            "running": True,
+            "phase": "initializing",
+            "message": "Starting...",
+            "species_discovered": 0,
+            "images_queued": 0,
+            "images_downloaded": 0,
+            "images_cors_skipped": 0,
+            "images_failed": 0,
+            "bytes_downloaded": 0,
+        }
+        self._push_status()
+
+        producer_done = asyncio.Event()
+        dl_task = asyncio.create_task(self._run_downloader(producer_done, workers, max_retries))
+
+        try:
+            if cfg.get("geo_mode", "counties") == "bbox":
+                bbox = cfg.get("bbox", DFW_BBOX)
+                geo = {
+                    "swlat": bbox.get("swlat", DFW_BBOX["swlat"]),
+                    "swlng": bbox.get("swlng", DFW_BBOX["swlng"]),
+                    "nelat": bbox.get("nelat", DFW_BBOX["nelat"]),
+                    "nelng": bbox.get("nelng", DFW_BBOX["nelng"]),
+                }
+            else:
+                place_ids = await self.resolve_dfw_places(cfg.get("selected_counties", DFW_COUNTIES))
+                geo = {"place_id": ",".join(str(p) for p in place_ids)} if place_ids else dict(DFW_BBOX)
+
+            common_params = self._build_common_api_params(cfg, geo)
+
+            # 1. Catalogue species
+            if not cfg.get("skip_catalogue", False):
+                self.status["phase"] = "cataloguing"
+                for iconic in selected_iconic:
+                    if self.stop_requested:
+                        break
+                    page = 1
+                    while not self.stop_requested:
+                        self.status["message"] = f"Cataloguing DFW {iconic} species (page {page})..."
+                        self._push_status()
+                        data = await self.api_get(
+                            "/observations/species_counts",
+                            {**common_params, "iconic_taxa": iconic, "per_page": 500, "page": page},
+                        )
+                        results = data.get("results", [])
+                        if not results:
+                            break
+                        batch = []
+                        for entry in results:
+                            t = entry.get("taxon") or {}
+                            tid = t.get("id")
+                            if not tid:
+                                continue
+                            dp = t.get("default_photo") or {}
+                            batch.append(
+                                {
+                                    "taxon_id": tid,
+                                    "scientific_name": t.get("name", f"Taxon {tid}"),
+                                    "common_name": t.get("preferred_common_name"),
+                                    "iconic_taxon": t.get("iconic_taxon_name") or iconic,
+                                    "rank": t.get("rank"),
+                                    "observation_count": entry.get("count", 0),
+                                    "wikipedia_url": t.get("wikipedia_url"),
+                                    "default_photo_url": dp.get("medium_url") or dp.get("url"),
+                                }
+                            )
+                        self._upsert_species(batch)
+                        self.status["species_discovered"] += len(batch)
+                        await self.persist_db()
+                        self._push_status()
+                        total = data.get("total_results", 0)
+                        if page * 500 >= total or page * 500 >= 10000:
+                            break
+                        page += 1
+
+            def cap_reached() -> bool:
+                return max_session_images > 0 and self.status["images_queued"] >= max_session_images
+
+            # 2. Balanced Mode
+            if mode in ("balanced", "both") and not self.stop_requested and not cap_reached():
+                if cfg.get("reharvest_species", False):
+                    self.conn.execute("UPDATE species SET images_harvested = 0")
+                    self.conn.commit()
+
+                self.status["phase"] = "harvesting_balanced"
+                placeholders = ",".join("?" for _ in selected_iconic)
+                while not self.stop_requested and not cap_reached():
+                    unharvested = self.conn.execute(
+                        f"""
+                        SELECT taxon_id, scientific_name, common_name
+                        FROM species
+                        WHERE images_harvested = 0 AND iconic_taxon IN ({placeholders})
+                        ORDER BY observation_count DESC
+                        LIMIT 100
+                        """,
+                        selected_iconic,
+                    ).fetchall()
+                    if not unharvested:
+                        break
+                    for sp in unharvested:
+                        if self.stop_requested or cap_reached():
+                            break
+                        label = sp["common_name"] or sp["scientific_name"]
+                        self.status["message"] = f"Fetching photos for {label}..."
+                        self._push_status()
+                        obs_params = {
+                            **common_params,
+                            "taxon_id": sp["taxon_id"],
+                            "photos": "true",
+                            "order_by": obs_order_by,
+                            "order": "desc",
+                            "per_page": min(max(per_species * 3, 25), 200),
+                        }
+                        obs_data = await self.api_get("/observations", obs_params)
+                        remaining = (
+                            max_session_images - self.status["images_queued"]
+                            if max_session_images > 0
+                            else per_species
+                        )
+                        _, img_rows = self._extract_from_observations(
+                            obs_data.get("results", []),
+                            image_size=image_size,
+                            s3_only=s3_only,
+                            allowed_iconic=allowed_iconic_set,
+                            license_filter=license_filter,
+                            max_images=min(per_species, remaining),
+                        )
+                        if img_rows:
+                            self._enqueue_images(img_rows)
+                            self.status["images_queued"] += len(img_rows)
+                        self.conn.execute(
+                            "UPDATE species SET images_harvested = 1 WHERE taxon_id = ?",
+                            (sp["taxon_id"],),
+                        )
+                        self.conn.commit()
+                        self._push_status()
+
+            # 3. Firehose Mode
+            if mode in ("firehose", "both") and not self.stop_requested and not cap_reached():
+                self.status["phase"] = "harvesting_firehose"
+                cursor = int(self.get_state("firehose_id_above", "0") or "0")
+                for p_idx in range(1, max_firehose_pages + 1):
+                    if self.stop_requested or cap_reached():
+                        break
+                    self.status["message"] = (
+                        f"Firehose crawl page {p_idx}/{max_firehose_pages} (id_above={cursor})..."
+                    )
+                    self._push_status()
+                    obs_data = await self.api_get(
+                        "/observations",
+                        {
+                            **common_params,
+                            "iconic_taxa": ",".join(selected_iconic),
+                            "photos": "true",
+                            "order_by": "id",
+                            "order": "asc",
+                            "id_above": cursor,
+                            "per_page": 200,
+                        },
+                    )
+                    obs_list = obs_data.get("results", [])
+                    if not obs_list:
+                        break
+                    remaining = (
+                        max_session_images - self.status["images_queued"]
+                        if max_session_images > 0
+                        else None
+                    )
+                    sp_rows, img_rows = self._extract_from_observations(
+                        obs_list,
+                        image_size=image_size,
+                        s3_only=s3_only,
+                        allowed_iconic=allowed_iconic_set,
+                        license_filter=license_filter,
+                        max_images=remaining,
+                    )
+                    self._upsert_species(sp_rows)
+                    self._enqueue_images(img_rows)
+                    self.status["images_queued"] += len(img_rows)
+                    cursor = max(o["id"] for o in obs_list)
+                    self.set_state("firehose_id_above", str(cursor))
+                    self._push_status()
+
+        except Exception as exc:
+            self.status["message"] = f"Error: {exc}"
+        finally:
+            producer_done.set()
+            self.status["phase"] = "draining_downloads"
+            self.status["message"] = "Finishing queued image downloads..."
+            self._push_status()
+            await dl_task
+            await self.persist_db()
+            self.running = False
+            self.status["running"] = False
+            self.status["phase"] = "stopped" if self.stop_requested else "completed"
+            self.status["message"] = (
+                f"Done: {self.status['images_downloaded']} images persisted "
+                f"({self.status['images_cors_skipped']} CORS-skipped, {self.status['images_failed']} failed)."
+            )
+            self._push_status()
+
+    def get_stats_json(self) -> str:
+        sp_count = self.conn.execute("SELECT COUNT(*) AS c FROM species").fetchone()["c"]
+        row = self.conn.execute(
+            """
+            SELECT
+                COUNT(*) AS total_queued,
+                SUM(CASE WHEN status = 'completed' THEN 1 ELSE 0 END) AS completed,
+                COALESCE(SUM(CASE WHEN status = 'completed' THEN file_size_bytes ELSE 0 END), 0) AS total_bytes
+            FROM images
+            """
+        ).fetchone()
+        return json.dumps(
+            {
+                "total_species": sp_count,
+                "completed_images": row["completed"] or 0,
+                "total_bytes": row["total_bytes"] or 0,
+            }
+        )
+
+    def query_species_json(
+        self,
+        q: str = "",
+        iconic: str = "ALL",
+        only_local: bool = False,
+        sort_by: str = "obs_desc",
+        limit: int = 48,
+        offset: int = 0,
+    ) -> str:
+        where = []
+        params = []
+        if q.strip():
+            like = f"%{q.strip()}%"
+            where.append("(s.scientific_name LIKE ? OR s.common_name LIKE ?)")
+            params.extend([like, like])
+        if iconic and iconic != "ALL":
+            where.append("s.iconic_taxon = ?")
+            params.append(iconic)
+        if only_local:
+            where.append("EXISTS (SELECT 1 FROM images i WHERE i.taxon_id = s.taxon_id AND i.status = 'completed')")
+        where_sql = ("WHERE " + " AND ".join(where)) if where else ""
+
+        order_map = {
+            "obs_desc": "s.observation_count DESC",
+            "saved_desc": "local_image_count DESC, s.observation_count DESC",
+            "common_asc": "COALESCE(s.common_name, s.scientific_name) ASC",
+            "sci_asc": "s.scientific_name ASC",
+        }
+        order_sql = order_map.get(sort_by, "s.observation_count DESC")
+
+        total = self.conn.execute(f"SELECT COUNT(*) AS c FROM species s {where_sql}", params).fetchone()["c"]
+        rows = self.conn.execute(
+            f"""
+            SELECT s.*,
+                (SELECT i.photo_id FROM images i WHERE i.taxon_id = s.taxon_id AND i.status = 'completed' ORDER BY i.photo_id ASC LIMIT 1) AS sample_photo_id,
+                (SELECT COUNT(*) FROM images i WHERE i.taxon_id = s.taxon_id AND i.status = 'completed') AS local_image_count
+            FROM species s
+            {where_sql}
+            ORDER BY {order_sql}
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+        return json.dumps({"total": total, "items": [dict(r) for r in rows]})
+
+    def species_detail_json(self, taxon_id: int) -> str:
+        sp = self.conn.execute("SELECT * FROM species WHERE taxon_id = ?", (taxon_id,)).fetchone()
+        if not sp:
+            return json.dumps(None)
+        imgs = self.conn.execute(
+            """
+            SELECT photo_id, observation_id, source_url, license_code, attribution, file_size_bytes, status
+            FROM images
+            WHERE taxon_id = ?
+            ORDER BY CASE WHEN status = 'completed' THEN 0 ELSE 1 END, photo_id ASC
+            LIMIT 90
+            """,
+            (taxon_id,),
+        ).fetchall()
+        res = dict(sp)
+        res["images"] = [dict(r) for r in imgs]
+        return json.dumps(res)
+
+
+vault = WildlifeVault()
+  </script>
+
+  <script>
+    const DB_NAME = "DFWWildlifeVaultDB";
+    const DB_VERSION = 1;
+    let idb = null;
+    let pyodide = null;
+    let diskDirHandle = null;
+    const activeObjectURLs = new Set();
+
+    const VaultStorage = {
+      async open() {
+        return new Promise((resolve, reject) => {
+          const req = indexedDB.open(DB_NAME, DB_VERSION);
+          req.onupgradeneeded = (e) => {
+            const db = e.target.result;
+            if (!db.objectStoreNames.contains("meta")) db.createObjectStore("meta");
+            if (!db.objectStoreNames.contains("images")) {
+              const imgStore = db.createObjectStore("images", { keyPath: "photo_id" });
+              imgStore.createIndex("taxon_id", "taxon_id", { unique: false });
+            }
+          };
+          req.onsuccess = () => { idb = req.result; resolve(idb); };
+          req.onerror = () => reject(req.error);
+        });
+      },
+
+      async loadSqliteBytes() {
+        return new Promise((resolve, reject) => {
+          const tx = idb.transaction("meta", "readonly");
+          const req = tx.objectStore("meta").get("sqlite_db");
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => reject(req.error);
+        });
+      },
+
+      async saveSqliteBytes(uint8Array) {
+        const copy = new Uint8Array(uint8Array);
+        await new Promise((resolve, reject) => {
+          const tx = idb.transaction("meta", "readwrite");
+          tx.objectStore("meta").put(copy, "sqlite_db");
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        if (diskDirHandle) {
+          try {
+            const fh = await diskDirHandle.getFileHandle("dfw_wildlife.sqlite", { create: true });
+            const w = await fh.createWritable();
+            await w.write(copy);
+            await w.close();
+          } catch (e) {
+            console.warn("Disk SQLite write skipped:", e);
+          }
+        }
+      },
+
+      async saveImage(photoId, taxonId, uint8Array, mimeType, relPath) {
+        const blob = new Blob([new Uint8Array(uint8Array)], { type: mimeType });
+        await new Promise((resolve, reject) => {
+          const tx = idb.transaction("images", "readwrite");
+          tx.objectStore("images").put({ photo_id: photoId, taxon_id: taxonId, blob });
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+        if (diskDirHandle && relPath) {
+          try {
+            const parts = relPath.split("/");
+            let dir = diskDirHandle;
+            for (let i = 0; i < parts.length - 1; i++) {
+              dir = await dir.getDirectoryHandle(parts[i], { create: true });
+            }
+            const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
+            const w = await fh.createWritable();
+            await w.write(blob);
+            await w.close();
+          } catch (e) {
+            console.warn("Disk image write failed:", e);
+          }
+        }
+      },
+
+      async getImageBlobURL(photoId) {
+        if (!photoId) return null;
+        return new Promise((resolve) => {
+          const tx = idb.transaction("images", "readonly");
+          const req = tx.objectStore("images").get(photoId);
+          req.onsuccess = () => {
+            if (req.result && req.result.blob) {
+              const url = URL.createObjectURL(req.result.blob);
+              activeObjectURLs.add(url);
+              resolve(url);
+            } else {
+              resolve(null);
+            }
+          };
+          req.onerror = () => resolve(null);
+        });
+      },
+
+      async clearAll() {
+        return new Promise((resolve, reject) => {
+          const tx = idb.transaction(["meta", "images"], "readwrite");
+          tx.objectStore("meta").clear();
+          tx.objectStore("images").clear();
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+        });
+      }
+    };
+    window.VaultStorage = VaultStorage;
+
+    function toggleGeoMode() {
+      const mode = document.getElementById("opt-geo-mode").value;
+      const countiesBox = document.getElementById("geo-counties-box");
+      const bboxBox = document.getElementById("geo-bbox-box");
+      if (mode === "bbox") {
+        countiesBox.classList.add("hidden");
+        bboxBox.classList.remove("hidden");
+        bboxBox.classList.add("flex");
+      } else {
+        countiesBox.classList.remove("hidden");
+        bboxBox.classList.add("hidden");
+        bboxBox.classList.remove("flex");
+      }
+    }
+
+    function revokeOldURLs() {
+      for (const u of activeObjectURLs) URL.revokeObjectURL(u);
+      activeObjectURLs.clear();
+    }
+
+    function esc(str) {
+      return String(str ?? "").replace(/[&<>"']/g, s => ({
+        "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+      }[s]));
+    }
+
+    window.updateSyncUI = function(statusObj) {
+      const mb = (statusObj.bytes_downloaded / (1024 * 1024)).toFixed(1);
+      document.getElementById("sync-status").textContent =
+        `[${statusObj.phase}] ${statusObj.message} | Species: ${statusObj.species_discovered}, ` +
+        `Queued: ${statusObj.images_queued}, Downloaded: ${statusObj.images_downloaded} (${mb} MB), ` +
+        `CORS-skipped: ${statusObj.images_cors_skipped}, Failed: ${statusObj.images_failed}`;
+
+      const bar = document.getElementById("progress-bar");
+      if (statusObj.images_queued > 0) {
+        const done = statusObj.images_downloaded + statusObj.images_cors_skipped + statusObj.images_failed;
+        const pct = Math.min(100, Math.round((done / statusObj.images_queued) * 100));
+        bar.style.width = `${pct}%`;
+      } else if (statusObj.running) {
+        bar.style.width = "15%";
+      }
+
+      document.getElementById("btn-start").disabled = statusObj.running;
+      document.getElementById("btn-stop").disabled = !statusObj.running;
+
+      refreshStats();
+      if (!statusObj.running) {
+        refreshSpeciesGrid();
+      }
+    };
+
+    let currentPage = 0;
+    let totalItems = 0;
+
+    async function refreshStats() {
+      if (!pyodide) return;
+      const stats = JSON.parse(pyodide.runPython("vault.get_stats_json()"));
+      document.getElementById("stat-species").textContent = stats.total_species.toLocaleString();
+      document.getElementById("stat-images").textContent = stats.completed_images.toLocaleString();
+      document.getElementById("stat-disk").textContent = `${(stats.total_bytes / (1024 * 1024)).toFixed(1)} MB`;
+    }
+
+    async function refreshSpeciesGrid() {
+      if (!pyodide) return;
+      revokeOldURLs();
+      const q = document.getElementById("search-input").value;
+      const iconic = document.getElementById("taxon-filter").value;
+      const sortBy = document.getElementById("sort-filter").value;
+      const pageSize = parseInt(document.getElementById("page-size-filter").value, 10) || 48;
+      const onlyLocal = document.getElementById("only-local").checked;
+      const offset = currentPage * pageSize;
+
+      pyodide.globals.set("_q", q);
+      pyodide.globals.set("_iconic", iconic);
+      pyodide.globals.set("_only_local", onlyLocal);
+      pyodide.globals.set("_sort_by", sortBy);
+      pyodide.globals.set("_limit", pageSize);
+      pyodide.globals.set("_offset", offset);
+
+      const data = JSON.parse(
+        pyodide.runPython("vault.query_species_json(_q, _iconic, _only_local, _sort_by, _limit, _offset)")
+      );
+      totalItems = data.total;
+
+      const grid = document.getElementById("species-grid");
+      const empty = document.getElementById("empty-state");
+      if (data.items.length === 0) {
+        grid.innerHTML = "";
+        empty.classList.remove("hidden");
+      } else {
+        empty.classList.add("hidden");
+        const cards = await Promise.all(data.items.map(async (sp) => {
+          let imgSrc = await VaultStorage.getImageBlobURL(sp.sample_photo_id);
+          const isLocal = Boolean(imgSrc);
+          if (!imgSrc) imgSrc = sp.default_photo_url || "";
+          const title = sp.common_name || sp.scientific_name;
+          return `
+            <div onclick="openDetail(${sp.taxon_id})" class="border p-2 cursor-pointer flex flex-col justify-between gap-2">
+              <div class="h-36 flex items-center justify-center overflow-hidden border-b pb-1">
+                ${imgSrc ? `<img src="${esc(imgSrc)}" loading="lazy" class="w-full h-full object-cover" />` : `<span class="text-xs">No preview</span>`}
+              </div>
+              <div>
+                <div class="font-bold truncate">${esc(title)}</div>
+                <div class="text-xs italic truncate">${esc(sp.scientific_name)}</div>
+                <div class="text-xs pt-1">${esc(sp.iconic_taxon)} • ${sp.local_image_count} saved / ${sp.observation_count.toLocaleString()} obs ${isLocal ? "(local)" : ""}</div>
+              </div>
+            </div>`;
+        }));
+        grid.innerHTML = cards.join("");
+      }
+
+      const totalPages = Math.max(1, Math.ceil(totalItems / pageSize));
+      document.getElementById("page-info").textContent =
+        `Page ${currentPage + 1} of ${totalPages} (${totalItems.toLocaleString()} species)`;
+      document.getElementById("btn-prev").disabled = currentPage === 0;
+      document.getElementById("btn-next").disabled = (currentPage + 1) >= totalPages;
+    }
+
+    function changePage(delta) {
+      currentPage = Math.max(0, currentPage + delta);
+      refreshSpeciesGrid();
+    }
+
+    async function openDetail(taxonId) {
+      pyodide.globals.set("_detail_tid", taxonId);
+      const sp = JSON.parse(pyodide.runPython("vault.species_detail_json(_detail_tid)"));
+      if (!sp) return;
+
+      document.getElementById("modal-common").textContent = sp.common_name || sp.scientific_name;
+      document.getElementById("modal-sci").textContent = `${sp.scientific_name} (${sp.iconic_taxon}, ${sp.rank || ""})`;
+      document.getElementById("modal-meta").innerHTML = `
+        <span>DFW Observations: <strong>${sp.observation_count.toLocaleString()}</strong></span>
+        ${sp.wikipedia_url ? `<a href="${esc(sp.wikipedia_url)}" target="_blank" class="underline">Wikipedia</a>` : ""}
+      `;
+
+      const gallery = await Promise.all(sp.images.map(async (img) => {
+        let src = img.status === "completed" ? await VaultStorage.getImageBlobURL(img.photo_id) : null;
+        if (!src) src = img.source_url;
+        return `
+          <div class="border p-1">
+            <img src="${esc(src)}" loading="lazy" class="w-full h-36 object-cover" />
+            <div class="text-xs pt-1 truncate">[${esc(img.status)}] ${esc(img.license_code)}</div>
+          </div>`;
+      }));
+      document.getElementById("modal-gallery").innerHTML = gallery.join("");
+      document.getElementById("detail-modal").classList.remove("hidden");
+      document.getElementById("detail-modal").classList.add("flex");
+    }
+
+    function closeModal() {
+      document.getElementById("detail-modal").classList.add("hidden");
+      document.getElementById("detail-modal").classList.remove("flex");
+    }
+
+    async function linkDiskFolder() {
+      if (!window.showDirectoryPicker) {
+        alert("File System Access API requires Chrome/Edge over http://localhost or https://. Browser IndexedDB persistence is already active.");
+        return;
+      }
+      try {
+        diskDirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
+        document.getElementById("disk-folder-status").textContent = `Storage: ${diskDirHandle.name} + IndexedDB`;
+      } catch (e) {
+        if (e.name !== "AbortError") console.error(e);
+      }
+    }
+
+    function exportSqlite() {
+      const bytes = pyodide.runPython("vault.get_db_bytes()");
+      const blob = new Blob([new Uint8Array(bytes)], { type: "application/x-sqlite3" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "dfw_wildlife.sqlite";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    function exportCsv() {
+      const data = JSON.parse(
+        pyodide.runPython("vault.query_species_json('', 'ALL', False, 'obs_desc', 100000, 0)")
+      );
+      const headers = ["taxon_id", "scientific_name", "common_name", "iconic_taxon", "rank", "observation_count", "local_image_count", "wikipedia_url"];
+      const csvEsc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
+      const lines = [headers.join(",")];
+      for (const row of data.items) {
+        lines.push(headers.map(h => csvEsc(row[h])).join(","));
+      }
+      const blob = new Blob([lines.join("\n")], { type: "text/csv;charset=utf-8" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = "dfw_wildlife_catalogue.csv";
+      a.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+    }
+
+    async function resetFirehoseCursor() {
+      await pyodide.runPythonAsync("await vault.reset_firehose_cursor()");
+      document.getElementById("sync-status").textContent = "Firehose cursor reset to 0.";
+    }
+
+    async function clearVault() {
+      if (!confirm("Delete all locally persisted wildlife metadata and images from IndexedDB?")) return;
+      await VaultStorage.clearAll();
+      pyodide.runPython("vault.init_db(None)");
+      revokeOldURLs();
+      await refreshStats();
+      await refreshSpeciesGrid();
+      document.getElementById("sync-status").textContent = "Local vault cleared.";
+    }
+
+    function collectSyncConfig() {
+      const iconic = Array.from(
+        document.querySelectorAll("#opt-iconic-list input[type=checkbox]:checked")
+      ).map(el => el.value);
+
+      const counties = Array.from(
+        document.querySelectorAll("#geo-counties-box input[type=checkbox]:checked")
+      ).map(el => el.value);
+
+      return {
+        mode: document.getElementById("sync-mode").value,
+        per_species: parseInt(document.getElementById("sync-per-species").value, 10) || 8,
+        image_size: document.getElementById("sync-size").value,
+        workers: parseInt(document.getElementById("sync-workers").value, 10) || 16,
+        s3_only: document.getElementById("sync-s3-only").checked,
+        quality_grade: document.getElementById("opt-quality").value,
+        rank: document.getElementById("opt-rank").value,
+        origin_filter: document.getElementById("opt-origin").value,
+        obs_order_by: document.getElementById("opt-order-by").value,
+        date_from: document.getElementById("opt-date-from").value,
+        date_to: document.getElementById("opt-date-to").value,
+        exclude_captive: document.getElementById("opt-exclude-captive").checked,
+        iconic_taxa: iconic,
+        geo_mode: document.getElementById("opt-geo-mode").value,
+        selected_counties: counties,
+        bbox: {
+          swlat: parseFloat(document.getElementById("bbox-swlat").value) || 32.15,
+          swlng: parseFloat(document.getElementById("bbox-swlng").value) || -98.05,
+          nelat: parseFloat(document.getElementById("bbox-nelat").value) || 33.50,
+          nelng: parseFloat(document.getElementById("bbox-nelng").value) || -96.05,
+        },
+        license_filter: document.getElementById("opt-license").value,
+        rate_limit: parseFloat(document.getElementById("opt-rate").value) || 0.85,
+        max_retries: parseInt(document.getElementById("opt-retries").value, 10) || 2,
+        max_firehose_pages: parseInt(document.getElementById("opt-firehose-pages").value, 10) || 200,
+        max_session_images: parseInt(document.getElementById("opt-max-images").value, 10) || 0,
+        skip_catalogue: document.getElementById("opt-skip-catalogue").checked,
+        reharvest_species: document.getElementById("opt-reharvest").checked,
+      };
+    }
+
+    function startSync() {
+      const cfg = collectSyncConfig();
+      pyodide.globals.set("_sync_cfg_json", JSON.stringify(cfg));
+      pyodide.runPythonAsync("asyncio.ensure_future(vault.run_sync(_sync_cfg_json))");
+    }
+
+    function stopSync() {
+      pyodide.runPython("vault.stop_requested = True");
+    }
+
+    async function boot() {
+      const badge = document.getElementById("py-badge");
+      try {
+        await VaultStorage.open();
+        pyodide = await loadPyodide({ indexURL: "https://cdn.jsdelivr.net/pyodide/v0.27.6/full/" });
+        badge.textContent = "[Loading sqlite3...]";
+        await pyodide.loadPackage("sqlite3");
+
+        const pyCode = document.getElementById("py-engine").textContent;
+        await pyodide.runPythonAsync(pyCode);
+
+        const savedDb = await VaultStorage.loadSqliteBytes();
+        pyodide.globals.set("_saved_db", savedDb);
+        pyodide.runPython("vault.init_db(_saved_db)");
+
+        badge.textContent = "[Pyodide Ready]";
+        document.getElementById("btn-start").disabled = false;
+        document.getElementById("btn-export-db").disabled = false;
+        document.getElementById("btn-export-csv").disabled = false;
+        document.getElementById("btn-reset-cursor").disabled = false;
+        document.getElementById("btn-clear-db").disabled = false;
+        document.getElementById("sync-status").textContent = "Ready.";
+
+        await refreshStats();
+        await refreshSpeciesGrid();
+      } catch (err) {
+        badge.textContent = "[Boot Error]";
+        document.getElementById("sync-status").textContent = `Init failed: ${err}`;
+        console.error(err);
+      }
+    }
+
+    let searchTimer;
+    document.getElementById("search-input").addEventListener("input", () => {
+      clearTimeout(searchTimer);
+      searchTimer = setTimeout(() => { currentPage = 0; refreshSpeciesGrid(); }, 250);
+    });
+    document.getElementById("taxon-filter").addEventListener("change", () => {
+      currentPage = 0; refreshSpeciesGrid();
+    });
+    document.getElementById("sort-filter").addEventListener("change", () => {
+      currentPage = 0; refreshSpeciesGrid();
+    });
+    document.getElementById("page-size-filter").addEventListener("change", () => {
+      currentPage = 0; refreshSpeciesGrid();
+    });
+    document.getElementById("only-local").addEventListener("change", () => {
+      currentPage = 0; refreshSpeciesGrid();
+    });
+
+    boot();
+  </script>
+</body>
+</html>
