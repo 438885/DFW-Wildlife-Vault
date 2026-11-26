@@ -1466,7 +1466,6 @@ vault = WildlifeVault()
       const [sortBy, setSortBy] = createSignal("obs_desc");
       const [pageSize, setPageSize] = createSignal(48);
       const [onlyLocal, setOnlyLocal] = createSignal(false);
-      const [currentPage, setCurrentPage] = createSignal(0);
 
       const [speciesState, setSpeciesState] = createStore({
         total: 0,
@@ -1497,9 +1496,7 @@ vault = WildlifeVault()
         );
       });
 
-      const totalPages = createMemo(() =>
-        Math.max(1, Math.ceil(speciesState.total / (pageSize() || 48)))
-      );
+      const hasMore = createMemo(() => speciesState.items.length < speciesState.total);
 
       function refreshStats() {
         if (!pyodide) return;
@@ -1511,10 +1508,7 @@ vault = WildlifeVault()
         });
       }
 
-      function querySpeciesGrid(params) {
-        if (!pyodide) return;
-        const limit = params.pageSize || 48;
-        const offset = params.page * limit;
+      function fetchSpeciesSlice(params, limit, offset) {
         pyodide.globals.set("_q", params.q);
         pyodide.globals.set("_iconic", params.iconic);
         pyodide.globals.set("_only_local", params.onlyLocal);
@@ -1522,31 +1516,101 @@ vault = WildlifeVault()
         pyodide.globals.set("_limit", limit);
         pyodide.globals.set("_offset", offset);
 
-        const data = JSON.parse(
+        return JSON.parse(
           pyodide.runPython("vault.query_species_json(_q, _iconic, _only_local, _sort_by, _limit, _offset)")
         );
+      }
+
+      let loadingMore = false;
+
+      function checkSentinelAndLoad() {
+        if (!pyReady() || loadingMore) return;
+        if (speciesState.items.length >= speciesState.total) return;
+        const el = document.getElementById("scroll-sentinel");
+        if (!el) return;
+        const rect = el.getBoundingClientRect();
+        if (rect.top <= window.innerHeight + 400) {
+          loadMoreSpecies();
+        }
+      }
+
+      function querySpeciesGrid(params, preserveLoadedCount = false) {
+        if (!pyodide) return;
+        const baseSize = params.pageSize || 48;
+        const limit = preserveLoadedCount
+          ? Math.max(baseSize, speciesState.items.length)
+          : baseSize;
+        const data = fetchSpeciesSlice(params, limit, 0);
 
         setSpeciesState((draft) => {
           draft.total = data.total;
           reconcile(data.items, "taxon_id")(draft.items);
         });
+
+        if (speciesState.items.length < data.total) {
+          requestAnimationFrame(() => checkSentinelAndLoad());
+        }
+      }
+
+      function loadMoreSpecies() {
+        if (loadingMore || !pyReady() || !pyodide) return;
+        if (speciesState.items.length >= speciesState.total) return;
+        loadingMore = true;
+        let added = 0;
+        try {
+          const limit = pageSize() || 48;
+          const offset = speciesState.items.length;
+          const data = fetchSpeciesSlice(
+            {
+              q: debouncedQuery(),
+              iconic: taxonFilter(),
+              onlyLocal: onlyLocal(),
+              sortBy: sortBy(),
+            },
+            limit,
+            offset
+          );
+
+          setSpeciesState((draft) => {
+            draft.total = data.total;
+            const seen = new Set(draft.items.map((x) => x.taxon_id));
+            for (const item of data.items) {
+              if (!seen.has(item.taxon_id)) {
+                draft.items.push(item);
+                seen.add(item.taxon_id);
+                added++;
+              }
+            }
+          });
+        } finally {
+          loadingMore = false;
+        }
+
+        if (added > 0 && speciesState.items.length < speciesState.total) {
+          requestAnimationFrame(() => checkSentinelAndLoad());
+        }
       }
 
       function refreshSpeciesGrid() {
         if (!pyReady()) return;
-        querySpeciesGrid({
-          q: debouncedQuery(),
-          iconic: taxonFilter(),
-          sortBy: sortBy(),
-          pageSize: pageSize(),
-          onlyLocal: onlyLocal(),
-          page: currentPage(),
-        });
+        querySpeciesGrid(
+          {
+            q: debouncedQuery(),
+            iconic: taxonFilter(),
+            sortBy: sortBy(),
+            pageSize: pageSize(),
+            onlyLocal: onlyLocal(),
+          },
+          true
+        );
       }
 
       let refreshTimer = null;
       let lastRefreshAt = 0;
-      const REFRESH_INTERVAL_MS = 200;
+
+      function getRefreshIntervalMs() {
+        return Math.min(1200, 200 + Math.floor(speciesState.items.length / 200) * 150);
+      }
 
       function performLiveRefresh() {
         lastRefreshAt = performance.now();
@@ -1576,8 +1640,9 @@ vault = WildlifeVault()
           performLiveRefresh();
           return;
         }
+        const interval = getRefreshIntervalMs();
         const elapsed = performance.now() - lastRefreshAt;
-        if (elapsed >= REFRESH_INTERVAL_MS) {
+        if (elapsed >= interval) {
           if (refreshTimer) {
             clearTimeout(refreshTimer);
             refreshTimer = null;
@@ -1587,7 +1652,7 @@ vault = WildlifeVault()
           refreshTimer = setTimeout(() => {
             refreshTimer = null;
             performLiveRefresh();
-          }, REFRESH_INTERVAL_MS - elapsed);
+          }, interval - elapsed);
         }
       }
 
@@ -1623,7 +1688,6 @@ vault = WildlifeVault()
         (value) => {
           const timer = setTimeout(() => {
             setDebouncedQuery(value);
-            setCurrentPage(0);
           }, 250);
           return () => clearTimeout(timer);
         }
@@ -1637,11 +1701,10 @@ vault = WildlifeVault()
           sortBy: sortBy(),
           pageSize: pageSize(),
           onlyLocal: onlyLocal(),
-          page: currentPage(),
         }),
         (params) => {
           if (!params.ready) return;
-          querySpeciesGrid(params);
+          querySpeciesGrid(params, false);
         }
       );
 
@@ -1698,9 +1761,32 @@ vault = WildlifeVault()
           }
         };
         window.addEventListener("keydown", onKeyDown);
+
+        let sentinelObserver = null;
+        const sentinel = document.getElementById("scroll-sentinel");
+        if (sentinel && typeof IntersectionObserver !== "undefined") {
+          sentinelObserver = new IntersectionObserver(
+            (entries) => {
+              for (const entry of entries) {
+                if (entry.isIntersecting) {
+                  loadMoreSpecies();
+                }
+              }
+            },
+            { root: null, rootMargin: "400px 0px", threshold: 0 }
+          );
+          sentinelObserver.observe(sentinel);
+        }
+
+        const onScrollOrResize = () => checkSentinelAndLoad();
+        window.addEventListener("resize", onScrollOrResize, { passive: true });
+
         boot();
+
         return () => {
           window.removeEventListener("keydown", onKeyDown);
+          window.removeEventListener("resize", onScrollOrResize);
+          sentinelObserver?.disconnect();
         };
       });
 
@@ -1787,7 +1873,10 @@ vault = WildlifeVault()
         if (!confirm("Delete all locally persisted wildlife metadata and images from IndexedDB?")) return;
         await VaultStorage.clearAll();
         pyodide.runPython("vault.init_db(None)");
-        setCurrentPage(0);
+        setSpeciesState((draft) => {
+          draft.total = 0;
+          draft.items = [];
+        });
         refreshStats();
         refreshSpeciesGrid();
         setStatusNotice("Local vault cleared.");
@@ -2228,10 +2317,7 @@ vault = WildlifeVault()
             <select
               class="border p-1.5"
               value=${taxonFilter}
-              onChange=${(e) => {
-                setTaxonFilter(e.currentTarget.value);
-                setCurrentPage(0);
-              }}
+              onChange=${(e) => setTaxonFilter(e.currentTarget.value)}
             >
               <option value="ALL" selected=${() => taxonFilter() === "ALL"}>All Animalia</option>
               <option value="Aves" selected=${() => taxonFilter() === "Aves"}>Aves (Birds)</option>
@@ -2247,10 +2333,7 @@ vault = WildlifeVault()
             <select
               class="border p-1.5"
               value=${sortBy}
-              onChange=${(e) => {
-                setSortBy(e.currentTarget.value);
-                setCurrentPage(0);
-              }}
+              onChange=${(e) => setSortBy(e.currentTarget.value)}
             >
               <option value="obs_desc" selected=${() => sortBy() === "obs_desc"}>Sort: Most Observed</option>
               <option value="saved_desc" selected=${() => sortBy() === "saved_desc"}>Sort: Most Saved</option>
@@ -2260,24 +2343,18 @@ vault = WildlifeVault()
             <select
               class="border p-1.5"
               value=${pageSize}
-              onChange=${(e) => {
-                setPageSize(parseInt(e.currentTarget.value, 10) || 48);
-                setCurrentPage(0);
-              }}
+              onChange=${(e) => setPageSize(parseInt(e.currentTarget.value, 10) || 48)}
             >
-              <option value="24" selected=${() => pageSize() === 24}>24 / page</option>
-              <option value="48" selected=${() => pageSize() === 48}>48 / page</option>
-              <option value="96" selected=${() => pageSize() === 96}>96 / page</option>
-              <option value="192" selected=${() => pageSize() === 192}>192 / page</option>
+              <option value="24" selected=${() => pageSize() === 24}>24 / batch</option>
+              <option value="48" selected=${() => pageSize() === 48}>48 / batch</option>
+              <option value="96" selected=${() => pageSize() === 96}>96 / batch</option>
+              <option value="192" selected=${() => pageSize() === 192}>192 / batch</option>
             </select>
             <label>
               <input
                 type="checkbox"
                 checked=${onlyLocal}
-                onChange=${(e) => {
-                  setOnlyLocal(e.currentTarget.checked);
-                  setCurrentPage(0);
-                }}
+                onChange=${(e) => setOnlyLocal(e.currentTarget.checked)}
               /> Persisted images only
             </label>
           </section>
@@ -2323,27 +2400,35 @@ vault = WildlifeVault()
             </section>
           </Show>
 
-          <div class="flex justify-center items-center gap-3 py-2">
-            <button
-              type="button"
-              onClick=${(_e) => setCurrentPage((p) => Math.max(0, p - 1))}
-              disabled=${() => currentPage() === 0}
-              class="border px-2 py-1 disabled:opacity-40"
-            >
-              Prev
-            </button>
-            <span class="text-xs">
-              ${() =>
-                `Page ${currentPage() + 1} of ${totalPages()} (${speciesState.total.toLocaleString()} species)`}
-            </span>
-            <button
-              type="button"
-              onClick=${(_e) => setCurrentPage((p) => p + 1)}
-              disabled=${() => currentPage() + 1 >= totalPages()}
-              class="border px-2 py-1 disabled:opacity-40"
-            >
-              Next
-            </button>
+          <!-- Infinite Scroll Sentinel & Status -->
+          <div id="scroll-sentinel" class="flex flex-wrap justify-center items-center gap-3 py-4 text-xs">
+            <Show when=${() => speciesState.items.length > 0}>
+              <span>
+                ${() =>
+                  `Showing ${speciesState.items.length.toLocaleString()} of ${speciesState.total.toLocaleString()} species`}
+              </span>
+              <Show
+                when=${() => hasMore()}
+                fallback=${() => tpl`<span>• All loaded</span>`}
+              >
+                <button
+                  type="button"
+                  onClick=${(_e) => loadMoreSpecies()}
+                  class="border px-2 py-1"
+                >
+                  Load more
+                </button>
+              </Show>
+              <Show when=${() => speciesState.items.length > pageSize()}>
+                <button
+                  type="button"
+                  onClick=${(_e) => window.scrollTo({ top: 0, behavior: "smooth" })}
+                  class="border px-2 py-1"
+                >
+                  Top
+                </button>
+              </Show>
+            </Show>
           </div>
         </main>
 
