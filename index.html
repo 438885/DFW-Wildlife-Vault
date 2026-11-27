@@ -1,10 +1,64 @@
 <!DOCTYPE html>
-<html lang="en">
+<html lang="en" class="dark">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>DFW Wildlife Vault</title>
   <script src="https://cdn.tailwindcss.com"></script>
+  <script>
+    tailwind.config = { darkMode: "class" };
+  </script>
+  <style>
+    :root.dark {
+      color-scheme: dark;
+    }
+    .wiki-content p {
+      margin-bottom: 0.5rem;
+    }
+    .wiki-content p:last-child {
+      margin-bottom: 0;
+    }
+    .wiki-content b,
+    .wiki-content strong {
+      font-weight: 700;
+    }
+    .wiki-content i,
+    .wiki-content em {
+      font-style: italic;
+    }
+    .wiki-content ul {
+      list-style-type: disc;
+      padding-left: 1.25rem;
+      margin-bottom: 0.5rem;
+    }
+    .wiki-content ol {
+      list-style-type: decimal;
+      padding-left: 1.25rem;
+      margin-bottom: 0.5rem;
+    }
+    .wiki-content dl {
+      margin-bottom: 0.5rem;
+    }
+    .wiki-content dt {
+      font-weight: 600;
+      margin-top: 0.25rem;
+    }
+    .wiki-content dd {
+      padding-left: 1rem;
+    }
+    .wiki-content h4,
+    .wiki-content h5 {
+      font-weight: 600;
+      margin-top: 0.5rem;
+      margin-bottom: 0.25rem;
+    }
+    .wiki-content blockquote {
+      border-left: 2px solid currentColor;
+      padding-left: 0.75rem;
+      opacity: 0.85;
+      margin-bottom: 0.5rem;
+    }
+  </style>
   <script src="https://cdn.jsdelivr.net/pyodide/v0.27.6/full/pyodide.js"></script>
   <script type="importmap">
     {
@@ -21,17 +75,20 @@
     }
   </script>
 </head>
-<body class="p-4 max-w-6xl mx-auto font-sans text-sm">
+<body class="p-4 max-w-6xl mx-auto font-sans text-sm bg-white text-neutral-900 dark:bg-neutral-950 dark:text-neutral-100">
   <div id="app"></div>
 
   <script type="text/plain" id="py-engine">
 import asyncio
+import hashlib
+import html as html_lib
 import json
 import re
 import sqlite3
 import time
+from html.parser import HTMLParser
 from pathlib import Path
-from urllib.parse import urlencode
+from urllib.parse import quote, unquote, urlencode
 import js
 from pyodide.ffi import to_js
 from pyodide.http import pyfetch
@@ -77,6 +134,39 @@ DFW_BBOX = {
 
 SIZE_PATTERN = re.compile(r"/(square|thumb|small|medium|large|original)(\.\w+)")
 SLUG_RE = re.compile(r"[^a-z0-9]+")
+WIKI_URL_RE = re.compile(r"^https?://([a-z-]+)\.(?:m\.)?wikipedia\.org/wiki/([^?#]+)", re.I)
+SKIP_WIKI_SECTIONS = {
+    "references",
+    "external links",
+    "further reading",
+    "bibliography",
+    "notes",
+    "footnotes",
+    "citations",
+    "sources",
+    "gallery",
+}
+ALLOWED_WIKI_TAGS = {
+    "p",
+    "b",
+    "strong",
+    "i",
+    "em",
+    "u",
+    "s",
+    "sub",
+    "sup",
+    "ul",
+    "ol",
+    "li",
+    "dl",
+    "dt",
+    "dd",
+    "blockquote",
+    "br",
+}
+DROP_SUBTREE_TAGS = {"script", "style", "noscript", "table", "figure", "figcaption"}
+VOID_HTML_TAGS = {"br", "hr", "img", "input", "meta", "link"}
 
 
 def slugify(text: str) -> str:
@@ -90,6 +180,159 @@ def rewrite_photo_url(url: str, target_size: str) -> tuple[str, str]:
         ext = "jpg"
     new_url = SIZE_PATTERN.sub(rf"/{target_size}\2", url, count=1) if match else url
     return new_url, ext
+
+
+def parse_wiki_target(wikipedia_url: str | None, scientific_name: str) -> tuple[str, str]:
+    if wikipedia_url:
+        m = WIKI_URL_RE.match(wikipedia_url.strip())
+        if m:
+            lang = m.group(1).lower()
+            title = unquote(m.group(2)).replace("_", " ").strip()
+            if title:
+                return lang, title
+    return "en", scientific_name.strip()
+
+
+def strip_html_text(html_str: str) -> str:
+    txt = re.sub(r"<[^>]+>", " ", html_str)
+    return re.sub(r"\s+", " ", html_lib.unescape(txt)).strip()
+
+
+def clean_wiki_html_fragment(html_str: str) -> str:
+    cleaned = re.sub(r"<p>\s*</p>", "", html_str)
+    return cleaned.strip()
+
+
+class WikiExtractParser(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.lead_parts: list[str] = []
+        self.sections: list[dict] = []
+        self.current_section: dict | None = None
+        self.in_heading_level: int | None = None
+        self.heading_buf: list[str] = []
+        self.skip_until_level: int | None = None
+        self.drop_depth: int = 0
+        self.open_tags: list[str] = []
+
+    def _emit(self, chunk: str) -> None:
+        if self.current_section is None:
+            self.lead_parts.append(chunk)
+        else:
+            self.current_section["parts"].append(chunk)
+
+    def _close_all_open_tags(self) -> None:
+        while self.open_tags:
+            top = self.open_tags.pop()
+            self._emit(f"</{top}>")
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        attr_map = {k.lower(): (v or "") for k, v in attrs}
+
+        if self.drop_depth > 0:
+            if tag not in VOID_HTML_TAGS:
+                self.drop_depth += 1
+            return
+
+        cls = attr_map.get("class", "")
+        if tag in DROP_SUBTREE_TAGS or (tag == "sup" and "reference" in cls) or "mw-editsection" in cls:
+            if tag not in VOID_HTML_TAGS:
+                self.drop_depth = 1
+            return
+
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6"):
+            self._close_all_open_tags()
+            self.in_heading_level = int(tag[1])
+            self.heading_buf = []
+            return
+
+        if self.in_heading_level is not None or self.skip_until_level is not None:
+            return
+
+        if tag == "br":
+            self._emit("<br>")
+        elif tag in ALLOWED_WIKI_TAGS:
+            self.open_tags.append(tag)
+            self._emit(f"<{tag}>")
+
+    def handle_startendtag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        tag = tag.lower()
+        if self.drop_depth > 0 or self.in_heading_level is not None or self.skip_until_level is not None:
+            return
+        if tag == "br":
+            self._emit("<br>")
+
+    def handle_endtag(self, tag: str) -> None:
+        tag = tag.lower()
+        if self.drop_depth > 0:
+            if tag not in VOID_HTML_TAGS:
+                self.drop_depth -= 1
+            return
+
+        if tag in ("h1", "h2", "h3", "h4", "h5", "h6") and self.in_heading_level is not None:
+            level = self.in_heading_level
+            title = re.sub(r"\s+", " ", "".join(self.heading_buf)).strip()
+            self.in_heading_level = None
+            self.heading_buf = []
+
+            if self.skip_until_level is not None:
+                if level > self.skip_until_level:
+                    return
+                self.skip_until_level = None
+
+            if title.lower() in SKIP_WIKI_SECTIONS:
+                self.skip_until_level = level
+                return
+
+            if level <= 2 or self.current_section is None:
+                if title:
+                    self.current_section = {"title": title, "parts": []}
+                    self.sections.append(self.current_section)
+            elif title:
+                h_tag = "h4" if level == 3 else "h5"
+                self._emit(f"<{h_tag}>{html_lib.escape(title, quote=False)}</{h_tag}>")
+            return
+
+        if self.in_heading_level is not None or self.skip_until_level is not None:
+            return
+
+        if tag in ALLOWED_WIKI_TAGS and tag != "br" and tag in self.open_tags:
+            while self.open_tags:
+                top = self.open_tags.pop()
+                self._emit(f"</{top}>")
+                if top == tag:
+                    break
+
+    def handle_data(self, data: str) -> None:
+        if self.drop_depth > 0:
+            return
+        if self.in_heading_level is not None:
+            self.heading_buf.append(data)
+            return
+        if self.skip_until_level is not None:
+            return
+        self._emit(html_lib.escape(data, quote=False))
+
+
+def parse_wiki_html(raw_html: str) -> tuple[str, str, list[dict]]:
+    if not raw_html:
+        return "", "", []
+    parser = WikiExtractParser()
+    parser.feed(raw_html)
+    parser.close()
+    parser._close_all_open_tags()
+
+    lead_html = clean_wiki_html_fragment("".join(parser.lead_parts))
+    lead_text = strip_html_text(lead_html)
+
+    sections = []
+    for sec in parser.sections:
+        sec_html = clean_wiki_html_fragment("".join(sec["parts"]))
+        if strip_html_text(sec_html):
+            sections.append({"title": sec["title"], "html": sec_html})
+
+    return lead_html, lead_text, sections
 
 
 SCHEMA_SQL = """
@@ -117,6 +360,7 @@ CREATE TABLE IF NOT EXISTS species (
     wikipedia_url TEXT,
     default_photo_url TEXT,
     images_harvested INTEGER DEFAULT 0,
+    harvested_depth INTEGER NOT NULL DEFAULT 0,
     local_image_count INTEGER NOT NULL DEFAULT 0,
     sample_photo_id INTEGER,
     last_synced_at TEXT DEFAULT (datetime('now'))
@@ -124,6 +368,26 @@ CREATE TABLE IF NOT EXISTS species (
 
 CREATE INDEX IF NOT EXISTS idx_species_iconic ON species(iconic_taxon);
 CREATE INDEX IF NOT EXISTS idx_species_obs_count ON species(observation_count DESC);
+
+CREATE TABLE IF NOT EXISTS species_wiki (
+    taxon_id INTEGER PRIMARY KEY,
+    wiki_lang TEXT NOT NULL DEFAULT 'en',
+    wiki_title TEXT,
+    wiki_description TEXT,
+    wiki_lead TEXT,
+    wiki_lead_html TEXT,
+    wiki_sections_json TEXT,
+    wiki_thumbnail_url TEXT,
+    wiki_page_url TEXT,
+    wiki_thumb_cached INTEGER NOT NULL DEFAULT 0,
+    has_full INTEGER NOT NULL DEFAULT 0,
+    status TEXT NOT NULL DEFAULT 'pending',
+    error_message TEXT,
+    fetched_at TEXT DEFAULT (datetime('now')),
+    FOREIGN KEY (taxon_id) REFERENCES species(taxon_id) ON DELETE CASCADE
+);
+
+CREATE INDEX IF NOT EXISTS idx_wiki_status ON species_wiki(status);
 
 CREATE TABLE IF NOT EXISTS images (
     photo_id INTEGER PRIMARY KEY,
@@ -139,6 +403,7 @@ CREATE TABLE IF NOT EXISTS images (
     width INTEGER,
     height INTEGER,
     file_size_bytes INTEGER DEFAULT 0,
+    species_rank INTEGER NOT NULL DEFAULT 1,
     status TEXT NOT NULL DEFAULT 'pending',
     retries INTEGER NOT NULL DEFAULT 0,
     error_message TEXT,
@@ -178,9 +443,11 @@ class WildlifeVault:
     def __init__(self):
         self.conn: sqlite3.Connection | None = None
         self.limiter = AsyncRateLimiter(0.85)
+        self.wiki_limiter = AsyncRateLimiter(2.5)
         self.running = False
         self.stop_requested = False
         self._work_event = asyncio.Event()
+        self._wiki_event = asyncio.Event()
         self.status = {
             "running": False,
             "phase": "idle",
@@ -191,6 +458,7 @@ class WildlifeVault:
             "images_cors_skipped": 0,
             "images_failed": 0,
             "bytes_downloaded": 0,
+            "wiki_fetched": 0,
         }
 
     def init_db(self, existing_bytes=None) -> None:
@@ -232,9 +500,35 @@ class WildlifeVault:
                     )
                 """
             )
+        if "harvested_depth" not in sp_cols:
+            self.conn.execute("ALTER TABLE species ADD COLUMN harvested_depth INTEGER NOT NULL DEFAULT 0")
+            self.conn.execute(
+                """
+                UPDATE species SET harvested_depth = CASE
+                    WHEN images_harvested = 1 THEN MAX(1, local_image_count)
+                    ELSE 0
+                END
+                """
+            )
+
+        img_cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(images)").fetchall()]
+        if "species_rank" not in img_cols:
+            self.conn.execute("ALTER TABLE images ADD COLUMN species_rank INTEGER NOT NULL DEFAULT 1")
+
+        wiki_cols = [r["name"] for r in self.conn.execute("PRAGMA table_info(species_wiki)").fetchall()]
+        if "wiki_thumb_cached" not in wiki_cols:
+            self.conn.execute("ALTER TABLE species_wiki ADD COLUMN wiki_thumb_cached INTEGER NOT NULL DEFAULT 0")
+        if "has_full" not in wiki_cols:
+            self.conn.execute("ALTER TABLE species_wiki ADD COLUMN has_full INTEGER NOT NULL DEFAULT 0")
+        if "wiki_lead_html" not in wiki_cols:
+            self.conn.execute("ALTER TABLE species_wiki ADD COLUMN wiki_lead_html TEXT")
+            self.conn.execute("UPDATE species_wiki SET has_full = 0 WHERE status = 'completed'")
 
         self.conn.execute(
             "CREATE INDEX IF NOT EXISTS idx_species_local ON species(local_image_count DESC, observation_count DESC)"
+        )
+        self.conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_images_status_rank ON images(status, species_rank, photo_id)"
         )
         self.conn.execute("UPDATE images SET status = 'pending' WHERE status = 'downloading'")
         self.conn.commit()
@@ -242,6 +536,7 @@ class WildlifeVault:
     def request_stop(self) -> None:
         self.stop_requested = True
         self._work_event.set()
+        self._wiki_event.set()
 
     async def persist_db(self) -> None:
         if not self.conn:
@@ -301,6 +596,521 @@ class WildlifeVault:
                 await asyncio.sleep(backoff)
                 backoff = min(backoff * 2, 30.0)
         return {"results": [], "total_results": 0}
+
+    async def wiki_api_get(self, lang: str, params: dict) -> dict:
+        qs = urlencode({**params, "origin": "*"})
+        url = f"https://{lang}.wikipedia.org/w/api.php?{qs}"
+        backoff = 1.5
+        for attempt in range(4):
+            await self.wiki_limiter.acquire()
+            try:
+                resp = await pyfetch(url, method="GET")
+                if resp.status == 429 or resp.status >= 500:
+                    await asyncio.sleep(backoff)
+                    backoff = min(backoff * 2, 15.0)
+                    continue
+                if resp.status >= 400:
+                    raise RuntimeError(f"Wikipedia HTTP {resp.status}")
+                return await resp.json()
+            except Exception:
+                if attempt == 3:
+                    raise
+                await asyncio.sleep(backoff)
+                backoff = min(backoff * 2, 15.0)
+        return {}
+
+    async def wiki_rest_summary(self, lang: str, title: str) -> dict | None:
+        encoded = quote(title.replace(" ", "_"), safe="")
+        url = f"https://{lang}.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+        await self.wiki_limiter.acquire()
+        resp = await pyfetch(url, method="GET", headers={"Accept": "application/json"})
+        if resp.status == 200:
+            return await resp.json()
+        return None
+
+    async def _cache_wiki_thumbnail(self, taxon_id: int, thumb_url: str | None) -> int:
+        if not thumb_url:
+            return 0
+        try:
+            nbytes = int(await js.VaultStorage.fetchAndSaveWikiThumb(taxon_id, thumb_url))
+            if nbytes > 0:
+                self.conn.execute(
+                    "UPDATE species_wiki SET wiki_thumb_cached = 1 WHERE taxon_id = ?",
+                    (taxon_id,),
+                )
+                self.conn.commit()
+                return 1
+        except Exception:
+            pass
+        return 0
+
+    def _upsert_wiki_row(self, row: dict) -> None:
+        self.conn.execute(
+            """
+            INSERT INTO species_wiki (
+                taxon_id, wiki_lang, wiki_title, wiki_description, wiki_lead, wiki_lead_html,
+                wiki_sections_json, wiki_thumbnail_url, wiki_page_url,
+                wiki_thumb_cached, has_full, status, error_message, fetched_at
+            )
+            VALUES (
+                :taxon_id, :wiki_lang, :wiki_title, :wiki_description, :wiki_lead, :wiki_lead_html,
+                :wiki_sections_json, :wiki_thumbnail_url, :wiki_page_url,
+                :wiki_thumb_cached, :has_full, :status, :error_message, datetime('now')
+            )
+            ON CONFLICT(taxon_id) DO UPDATE SET
+                wiki_lang = excluded.wiki_lang,
+                wiki_title = COALESCE(excluded.wiki_title, species_wiki.wiki_title),
+                wiki_description = COALESCE(excluded.wiki_description, species_wiki.wiki_description),
+                wiki_lead = COALESCE(excluded.wiki_lead, species_wiki.wiki_lead),
+                wiki_lead_html = COALESCE(excluded.wiki_lead_html, species_wiki.wiki_lead_html),
+                wiki_sections_json = CASE
+                    WHEN excluded.has_full = 1 THEN excluded.wiki_sections_json
+                    ELSE COALESCE(species_wiki.wiki_sections_json, excluded.wiki_sections_json)
+                END,
+                wiki_thumbnail_url = COALESCE(excluded.wiki_thumbnail_url, species_wiki.wiki_thumbnail_url),
+                wiki_page_url = COALESCE(excluded.wiki_page_url, species_wiki.wiki_page_url),
+                wiki_thumb_cached = MAX(species_wiki.wiki_thumb_cached, excluded.wiki_thumb_cached),
+                has_full = MAX(species_wiki.has_full, excluded.has_full),
+                status = excluded.status,
+                error_message = excluded.error_message,
+                fetched_at = datetime('now')
+            """,
+            row,
+        )
+
+    async def fetch_species_wiki(self, taxon_id: int, force: bool = False) -> dict | None:
+        sp = self.conn.execute(
+            "SELECT taxon_id, scientific_name, common_name, wikipedia_url FROM species WHERE taxon_id = ?",
+            (taxon_id,),
+        ).fetchone()
+        if not sp:
+            return None
+
+        if not force:
+            existing = self.conn.execute(
+                "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+            ).fetchone()
+            if existing and existing["status"] == "completed" and existing["has_full"] == 1 and existing["wiki_lead_html"]:
+                if existing["wiki_thumbnail_url"] and not existing["wiki_thumb_cached"]:
+                    await self._cache_wiki_thumbnail(taxon_id, existing["wiki_thumbnail_url"])
+                    await self.persist_db()
+                    existing = self.conn.execute(
+                        "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+                    ).fetchone()
+                return self._format_wiki_row(existing)
+
+        lang, title = parse_wiki_target(sp["wikipedia_url"], sp["scientific_name"])
+        candidates = [(lang, title)]
+        if lang != "en" or title.lower() != sp["scientific_name"].lower():
+            candidates.append(("en", sp["scientific_name"]))
+
+        chosen_page = None
+        chosen_lang = lang
+
+        try:
+            for c_lang, c_title in candidates:
+                data = await self.wiki_api_get(
+                    c_lang,
+                    {
+                        "action": "query",
+                        "prop": "extracts|description|pageimages|info",
+                        "piprop": "thumbnail",
+                        "pithumbsize": "480",
+                        "inprop": "url",
+                        "redirects": "1",
+                        "format": "json",
+                        "formatversion": "2",
+                        "titles": c_title,
+                    },
+                )
+                pages = (data.get("query") or {}).get("pages") or []
+                if pages and not pages[0].get("missing"):
+                    p = pages[0]
+                    desc_lower = (p.get("description") or "").lower()
+                    if "disambiguation" not in desc_lower:
+                        chosen_page = p
+                        chosen_lang = c_lang
+                        break
+
+            if not chosen_page:
+                search_queries = [sp["scientific_name"]]
+                if sp["common_name"]:
+                    search_queries.append(sp["common_name"])
+                for sq in search_queries:
+                    sdata = await self.wiki_api_get(
+                        "en",
+                        {
+                            "action": "query",
+                            "list": "search",
+                            "srsearch": sq,
+                            "srlimit": "3",
+                            "format": "json",
+                            "formatversion": "2",
+                        },
+                    )
+                    hits = (sdata.get("query") or {}).get("search") or []
+                    for hit in hits:
+                        htitle = hit.get("title")
+                        if not htitle:
+                            continue
+                        data = await self.wiki_api_get(
+                            "en",
+                            {
+                                "action": "query",
+                                "prop": "extracts|description|pageimages|info",
+                                "piprop": "thumbnail",
+                                "pithumbsize": "480",
+                                "inprop": "url",
+                                "redirects": "1",
+                                "format": "json",
+                                "formatversion": "2",
+                                "titles": htitle,
+                            },
+                        )
+                        pages = (data.get("query") or {}).get("pages") or []
+                        if pages and not pages[0].get("missing"):
+                            p = pages[0]
+                            desc_lower = (p.get("description") or "").lower()
+                            if "disambiguation" not in desc_lower:
+                                chosen_page = p
+                                chosen_lang = "en"
+                                break
+                    if chosen_page:
+                        break
+
+            if not chosen_page:
+                rest_data = await self.wiki_rest_summary(lang, title)
+                if rest_data and rest_data.get("type") != "disambiguation" and (rest_data.get("extract_html") or rest_data.get("extract")):
+                    thumb_url = (rest_data.get("thumbnail") or {}).get("source")
+                    raw_html = rest_data.get("extract_html") or f"<p>{html_lib.escape(rest_data.get('extract') or '')}</p>"
+                    lead_html, lead_text, _ = parse_wiki_html(raw_html)
+                    self._upsert_wiki_row(
+                        {
+                            "taxon_id": taxon_id,
+                            "wiki_lang": lang,
+                            "wiki_title": rest_data.get("title") or title,
+                            "wiki_description": rest_data.get("description"),
+                            "wiki_lead": lead_text,
+                            "wiki_lead_html": lead_html,
+                            "wiki_sections_json": "[]",
+                            "wiki_thumbnail_url": thumb_url,
+                            "wiki_page_url": ((rest_data.get("content_urls") or {}).get("desktop") or {}).get("page")
+                            or sp["wikipedia_url"],
+                            "wiki_thumb_cached": 0,
+                            "has_full": 1,
+                            "status": "completed",
+                            "error_message": None,
+                        }
+                    )
+                    self.conn.commit()
+                    await self._cache_wiki_thumbnail(taxon_id, thumb_url)
+                    await self.persist_db()
+                    row = self.conn.execute(
+                        "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+                    ).fetchone()
+                    return self._format_wiki_row(row)
+
+                self._upsert_wiki_row(
+                    {
+                        "taxon_id": taxon_id,
+                        "wiki_lang": lang,
+                        "wiki_title": None,
+                        "wiki_description": None,
+                        "wiki_lead": None,
+                        "wiki_lead_html": None,
+                        "wiki_sections_json": None,
+                        "wiki_thumbnail_url": None,
+                        "wiki_page_url": sp["wikipedia_url"],
+                        "wiki_thumb_cached": 0,
+                        "has_full": 1,
+                        "status": "not_found",
+                        "error_message": "No matching Wikipedia article found",
+                    }
+                )
+                self.conn.commit()
+                await self.persist_db()
+                row = self.conn.execute(
+                    "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+                ).fetchone()
+                return self._format_wiki_row(row)
+
+            raw_extract = chosen_page.get("extract") or ""
+            lead_html, lead_text, sections = parse_wiki_html(raw_extract)
+            page_url = chosen_page.get("fullurl") or sp["wikipedia_url"]
+            thumb_url = (chosen_page.get("thumbnail") or {}).get("source")
+            desc = chosen_page.get("description")
+
+            if not lead_html and not sections:
+                rest_data = await self.wiki_rest_summary(chosen_lang, chosen_page.get("title") or title)
+                if rest_data:
+                    raw_html = rest_data.get("extract_html") or f"<p>{html_lib.escape(rest_data.get('extract') or '')}</p>"
+                    lead_html, lead_text, _ = parse_wiki_html(raw_html)
+                    desc = desc or rest_data.get("description")
+                    thumb_url = thumb_url or (rest_data.get("thumbnail") or {}).get("source")
+
+            self._upsert_wiki_row(
+                {
+                    "taxon_id": taxon_id,
+                    "wiki_lang": chosen_lang,
+                    "wiki_title": chosen_page.get("title") or title,
+                    "wiki_description": desc,
+                    "wiki_lead": lead_text,
+                    "wiki_lead_html": lead_html,
+                    "wiki_sections_json": json.dumps(sections),
+                    "wiki_thumbnail_url": thumb_url,
+                    "wiki_page_url": page_url,
+                    "wiki_thumb_cached": 0,
+                    "has_full": 1,
+                    "status": "completed",
+                    "error_message": None,
+                }
+            )
+            if page_url and not sp["wikipedia_url"]:
+                self.conn.execute(
+                    "UPDATE species SET wikipedia_url = ? WHERE taxon_id = ?",
+                    (page_url, taxon_id),
+                )
+            self.conn.commit()
+            await self._cache_wiki_thumbnail(taxon_id, thumb_url)
+            await self.persist_db()
+
+            row = self.conn.execute(
+                "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+            ).fetchone()
+            return self._format_wiki_row(row)
+        except Exception as exc:
+            self._upsert_wiki_row(
+                {
+                    "taxon_id": taxon_id,
+                    "wiki_lang": lang,
+                    "wiki_title": None,
+                    "wiki_description": None,
+                    "wiki_lead": None,
+                    "wiki_lead_html": None,
+                    "wiki_sections_json": None,
+                    "wiki_thumbnail_url": None,
+                    "wiki_page_url": sp["wikipedia_url"],
+                    "wiki_thumb_cached": 0,
+                    "has_full": 0,
+                    "status": "failed",
+                    "error_message": str(exc)[:200],
+                }
+            )
+            self.conn.commit()
+            row = self.conn.execute(
+                "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+            ).fetchone()
+            return self._format_wiki_row(row)
+
+    async def _fetch_wiki_batch(self, species_rows: list[sqlite3.Row]) -> int:
+        by_lang: dict[str, list[dict]] = {}
+        for sp in species_rows:
+            lang, title = parse_wiki_target(sp["wikipedia_url"], sp["scientific_name"])
+            by_lang.setdefault(lang, []).append(
+                {
+                    "taxon_id": sp["taxon_id"],
+                    "lang": lang,
+                    "req_title": title,
+                    "wikipedia_url": sp["wikipedia_url"],
+                }
+            )
+
+        fetched_count = 0
+        thumb_tasks: list[tuple[int, str]] = []
+        for lang, items in by_lang.items():
+            if self.stop_requested:
+                break
+            unique_titles = list(dict.fromkeys(it["req_title"] for it in items))
+            try:
+                data = await self.wiki_api_get(
+                    lang,
+                    {
+                        "action": "query",
+                        "prop": "extracts|description|pageimages|info",
+                        "exintro": "1",
+                        "exlimit": str(len(unique_titles)),
+                        "piprop": "thumbnail",
+                        "pithumbsize": "480",
+                        "inprop": "url",
+                        "redirects": "1",
+                        "format": "json",
+                        "formatversion": "2",
+                        "titles": "|".join(unique_titles),
+                    },
+                )
+            except Exception:
+                continue
+
+            query = data.get("query") or {}
+            norm_map = {n["from"]: n["to"] for n in (query.get("normalized") or [])}
+            redir_map = {r["from"]: r["to"] for r in (query.get("redirects") or [])}
+            pages_by_title = {p.get("title"): p for p in (query.get("pages") or []) if p.get("title")}
+
+            for it in items:
+                t = norm_map.get(it["req_title"], it["req_title"])
+                for _ in range(5):
+                    if t in redir_map:
+                        t = redir_map[t]
+                    else:
+                        break
+                page = pages_by_title.get(t)
+                desc = (page or {}).get("description")
+                is_disambig = bool(desc and "disambiguation" in desc.lower())
+
+                if page and not page.get("missing") and not is_disambig and page.get("extract"):
+                    lead_html, lead_text, _ = parse_wiki_html(page.get("extract") or "")
+                    page_url = page.get("fullurl") or it["wikipedia_url"]
+                    thumb_url = (page.get("thumbnail") or {}).get("source")
+                    self._upsert_wiki_row(
+                        {
+                            "taxon_id": it["taxon_id"],
+                            "wiki_lang": lang,
+                            "wiki_title": page.get("title") or t,
+                            "wiki_description": desc,
+                            "wiki_lead": lead_text,
+                            "wiki_lead_html": lead_html,
+                            "wiki_sections_json": None,
+                            "wiki_thumbnail_url": thumb_url,
+                            "wiki_page_url": page_url,
+                            "wiki_thumb_cached": 0,
+                            "has_full": 0,
+                            "status": "completed",
+                            "error_message": None,
+                        }
+                    )
+                    if page_url and not it["wikipedia_url"]:
+                        self.conn.execute(
+                            "UPDATE species SET wikipedia_url = ? WHERE taxon_id = ?",
+                            (page_url, it["taxon_id"]),
+                        )
+                    if thumb_url:
+                        thumb_tasks.append((it["taxon_id"], thumb_url))
+                    fetched_count += 1
+                else:
+                    self._upsert_wiki_row(
+                        {
+                            "taxon_id": it["taxon_id"],
+                            "wiki_lang": lang,
+                            "wiki_title": None,
+                            "wiki_description": None,
+                            "wiki_lead": None,
+                            "wiki_lead_html": None,
+                            "wiki_sections_json": None,
+                            "wiki_thumbnail_url": None,
+                            "wiki_page_url": it["wikipedia_url"],
+                            "wiki_thumb_cached": 0,
+                            "has_full": 0,
+                            "status": "batch_miss",
+                            "error_message": None,
+                        }
+                    )
+            self.conn.commit()
+
+        for tid, turl in thumb_tasks:
+            if self.stop_requested:
+                break
+            await self._cache_wiki_thumbnail(tid, turl)
+
+        return fetched_count
+
+    async def _run_wiki_worker(self, catalogue_done: asyncio.Event, upgrade_full: bool = True) -> None:
+        batch_counter = 0
+        while not self.stop_requested:
+            self._wiki_event.clear()
+            rows = self.conn.execute(
+                """
+                SELECT s.taxon_id, s.scientific_name, s.wikipedia_url
+                FROM species s
+                LEFT JOIN species_wiki w ON w.taxon_id = s.taxon_id
+                WHERE w.taxon_id IS NULL
+                ORDER BY s.observation_count DESC
+                LIMIT 15
+                """
+            ).fetchall()
+            if rows:
+                n = await self._fetch_wiki_batch(rows)
+                if n > 0:
+                    self.status["wiki_fetched"] += n
+                    self._push_status()
+                batch_counter += 1
+                if batch_counter % 4 == 0:
+                    await self.persist_db()
+                continue
+
+            thumb_rows = self.conn.execute(
+                """
+                SELECT taxon_id, wiki_thumbnail_url
+                FROM species_wiki
+                WHERE status = 'completed' AND wiki_thumb_cached = 0 AND wiki_thumbnail_url IS NOT NULL
+                LIMIT 10
+                """
+            ).fetchall()
+            if thumb_rows:
+                for tr in thumb_rows:
+                    if self.stop_requested:
+                        break
+                    await self._cache_wiki_thumbnail(tr["taxon_id"], tr["wiki_thumbnail_url"])
+                await self.persist_db()
+                continue
+
+            if upgrade_full and catalogue_done.is_set():
+                partial = self.conn.execute(
+                    """
+                    SELECT w.taxon_id
+                    FROM species_wiki w
+                    JOIN species s ON s.taxon_id = w.taxon_id
+                    WHERE w.status = 'completed' AND (w.has_full = 0 OR w.wiki_lead_html IS NULL)
+                    ORDER BY s.observation_count DESC
+                    LIMIT 1
+                    """
+                ).fetchone()
+                if partial:
+                    await self.fetch_species_wiki(partial["taxon_id"], force=False)
+                    self.status["wiki_fetched"] += 1
+                    self._push_status()
+                    continue
+
+            if catalogue_done.is_set():
+                break
+            wait_wiki = asyncio.create_task(self._wiki_event.wait())
+            wait_done = asyncio.create_task(catalogue_done.wait())
+            _, pending = await asyncio.wait(
+                [wait_wiki, wait_done],
+                timeout=1.5,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for p in pending:
+                p.cancel()
+
+    async def sync_wiki_only(self) -> None:
+        if self.running:
+            return
+        self.running = True
+        self.stop_requested = False
+        self.status = {
+            "running": True,
+            "phase": "wiki_sync",
+            "message": "Saving formatted Wikipedia articles & thumbnails to IndexedDB...",
+            "species_discovered": 0,
+            "images_queued": 0,
+            "images_downloaded": 0,
+            "images_cors_skipped": 0,
+            "images_failed": 0,
+            "bytes_downloaded": 0,
+            "wiki_fetched": 0,
+        }
+        self._push_status()
+        try:
+            done_evt = asyncio.Event()
+            done_evt.set()
+            await self._run_wiki_worker(done_evt, upgrade_full=True)
+        finally:
+            await self.persist_db()
+            self.running = False
+            self.status["running"] = False
+            self.status["phase"] = "stopped" if self.stop_requested else "completed"
+            self.status["message"] = f"Wikipedia sync done: {self.status['wiki_fetched']} saved to IndexedDB."
+            self._push_status()
 
     async def resolve_dfw_places(self, selected_counties: list[str]) -> list[int]:
         target_counties = [c for c in selected_counties if c in DFW_COUNTIES] or list(DEFAULT_COUNTIES)
@@ -375,6 +1185,7 @@ class WildlifeVault:
             rows,
         )
         self.conn.commit()
+        self._wiki_event.set()
         return cur.rowcount
 
     def _enqueue_images(self, rows: list[dict]) -> int:
@@ -385,21 +1196,22 @@ class WildlifeVault:
             INSERT INTO images (
                 photo_id, observation_id, taxon_id, iconic_taxon,
                 source_url, size, extension, rel_path, license_code, attribution,
-                width, height, status
+                width, height, species_rank, status
             )
             VALUES (
                 :photo_id, :observation_id, :taxon_id, :iconic_taxon,
                 :source_url, :size, :extension, :rel_path, :license_code, :attribution,
-                :width, :height, 'pending'
+                :width, :height, :species_rank, :status
             )
             ON CONFLICT(photo_id) DO NOTHING
             """,
             rows,
         )
         self.conn.commit()
-        if cur.rowcount > 0:
+        pending_added = sum(1 for r in rows if r.get("status") == "pending")
+        if cur.rowcount > 0 and pending_added > 0:
             self._work_event.set()
-        return max(0, cur.rowcount)
+        return pending_added if cur.rowcount > 0 else 0
 
     def _extract_from_observations(
         self,
@@ -411,10 +1223,13 @@ class WildlifeVault:
         max_images: int | None = None,
         per_taxon_limit: int | None = None,
         existing_taxon_counts: dict[int, int] | None = None,
+        active_until_rank: int | None = None,
+        existing_photo_ids: set[int] | None = None,
     ) -> tuple[list[dict], list[dict]]:
         species_map = {}
         img_rows = []
         taxon_counts = existing_taxon_counts if existing_taxon_counts is not None else {}
+        seen_pids = existing_photo_ids if existing_photo_ids is not None else set()
 
         for obs in observations:
             obs_id = obs["id"]
@@ -450,7 +1265,7 @@ class WildlifeVault:
                     break
                 raw_url = photo.get("url")
                 pid = photo.get("id")
-                if not raw_url or not pid:
+                if not raw_url or not pid or pid in seen_pids:
                     continue
                 if s3_only and "inaturalist-open-data.s3.amazonaws.com" not in raw_url:
                     continue
@@ -460,6 +1275,9 @@ class WildlifeVault:
                     continue
                 if license_filter == "commercial" and lic not in ("cc0", "cc-by", "cc-by-sa"):
                     continue
+
+                next_rank = taxon_counts.get(tid, 0) + 1
+                row_status = "pending" if (active_until_rank is None or next_rank <= active_until_rank) else "staged"
 
                 dl_url, ext = rewrite_photo_url(raw_url, image_size)
                 dims = photo.get("original_dimensions") or {}
@@ -478,9 +1296,12 @@ class WildlifeVault:
                         "attribution": photo.get("attribution") or "",
                         "width": dims.get("width"),
                         "height": dims.get("height"),
+                        "species_rank": next_rank,
+                        "status": row_status,
                     }
                 )
-                taxon_counts[tid] = taxon_counts.get(tid, 0) + 1
+                seen_pids.add(pid)
+                taxon_counts[tid] = next_rank
 
             if max_images is not None and len(img_rows) >= max_images:
                 break
@@ -493,7 +1314,7 @@ class WildlifeVault:
             SELECT photo_id, taxon_id, source_url, rel_path
             FROM images
             WHERE status = 'pending' OR (status = 'failed' AND retries < ?)
-            ORDER BY photo_id ASC
+            ORDER BY species_rank ASC, photo_id ASC
             LIMIT ?
             """,
             (max_retries, limit),
@@ -529,7 +1350,6 @@ class WildlifeVault:
                         pid,
                         tid,
                         item["source_url"],
-                        item["rel_path"],
                     )
                 )
                 self.conn.execute(
@@ -543,7 +1363,10 @@ class WildlifeVault:
                 self.conn.execute(
                     """
                     UPDATE species
-                    SET local_image_count = local_image_count + 1,
+                    SET local_image_count = (
+                            SELECT COUNT(*) FROM images i
+                            WHERE i.taxon_id = species.taxon_id AND i.status = 'completed'
+                        ),
                         sample_photo_id = CASE
                             WHEN sample_photo_id IS NULL OR ? < sample_photo_id THEN ?
                             ELSE sample_photo_id
@@ -557,7 +1380,7 @@ class WildlifeVault:
                 self.status["bytes_downloaded"] += nbytes
                 self._push_status()
 
-                if self.status["images_downloaded"] % 40 == 0:
+                if self.status["images_downloaded"] % 10 == 0:
                     await self.persist_db()
 
             except Exception as exc:
@@ -611,6 +1434,20 @@ class WildlifeVault:
                 await q.put(None)
             await asyncio.gather(*workers, return_exceptions=True)
 
+    async def _wait_for_pending_drain(self, max_retries: int) -> None:
+        while not self.stop_requested:
+            active = self.conn.execute(
+                """
+                SELECT COUNT(*) AS c FROM images
+                WHERE status IN ('pending', 'downloading')
+                   OR (status = 'failed' AND retries < ?)
+                """,
+                (max_retries,),
+            ).fetchone()["c"]
+            if active == 0:
+                break
+            await asyncio.sleep(0.35)
+
     def _build_common_api_params(self, cfg: dict, geo: dict) -> dict:
         params = {
             "taxon_id": ANIMALIA_TAXON_ID,
@@ -645,10 +1482,11 @@ class WildlifeVault:
         self.running = True
         self.stop_requested = False
         self._work_event.clear()
+        self._wiki_event.clear()
         self.limiter = AsyncRateLimiter(float(cfg.get("rate_limit", 0.85)))
 
         mode = cfg.get("mode", "balanced")
-        per_species = int(cfg.get("per_species", 2))
+        per_species = max(1, int(cfg.get("per_species", 2)))
         image_size = cfg.get("image_size", "medium")
         workers = int(cfg.get("workers", 24))
         s3_only = bool(cfg.get("s3_only", True))
@@ -657,6 +1495,7 @@ class WildlifeVault:
         max_session_images = int(cfg.get("max_session_images", 0))
         license_filter = cfg.get("license_filter", "all")
         obs_order_by = cfg.get("obs_order_by", "votes")
+        fetch_wiki = bool(cfg.get("fetch_wiki", True))
         selected_iconic = [t for t in cfg.get("iconic_taxa", ANIMAL_ICONIC_TAXA) if t in ANIMAL_ICONIC_TAXA]
         if not selected_iconic:
             selected_iconic = list(ANIMAL_ICONIC_TAXA)
@@ -670,20 +1509,25 @@ class WildlifeVault:
         self.status = {
             "running": True,
             "phase": "initializing",
-            "message": "Starting...",
+            "message": "Starting sync...",
             "species_discovered": 0,
             "images_queued": pending_existing,
             "images_downloaded": 0,
             "images_cors_skipped": 0,
             "images_failed": 0,
             "bytes_downloaded": 0,
+            "wiki_fetched": 0,
         }
         self._push_status()
         if pending_existing > 0:
             self._work_event.set()
 
         producer_done = asyncio.Event()
+        catalogue_done = asyncio.Event()
         dl_task = asyncio.create_task(self._run_downloader(producer_done, workers, max_retries))
+        wiki_task = asyncio.create_task(self._run_wiki_worker(catalogue_done, upgrade_full=True)) if fetch_wiki else None
+        if wiki_task:
+            self._wiki_event.set()
 
         try:
             if cfg.get("geo_mode", "counties") == "bbox":
@@ -699,13 +1543,33 @@ class WildlifeVault:
                 geo = {"place_id": ",".join(str(p) for p in place_ids)} if place_ids else dict(DFW_BBOX)
 
             common_params = self._build_common_api_params(cfg, geo)
+            cat_sig_obj = {
+                "geo": geo,
+                "iconic": sorted(selected_iconic),
+                "qg": cfg.get("quality_grade", "research"),
+                "rank": cfg.get("rank", "species"),
+                "origin": cfg.get("origin_filter", "all"),
+                "d1": cfg.get("date_from", ""),
+                "d2": cfg.get("date_to", ""),
+                "captive": cfg.get("exclude_captive", True),
+            }
+            cat_sig = hashlib.sha256(json.dumps(cat_sig_obj, sort_keys=True).encode()).hexdigest()[:16]
+            total_species_now = self.conn.execute("SELECT COUNT(*) AS c FROM species").fetchone()["c"]
+            last_cat_sig = self.get_state("catalogue_sig", "")
+            last_cat_ts = float(self.get_state("catalogue_ts", "0") or "0")
+            catalogue_fresh = (
+                total_species_now > 0
+                and last_cat_sig == cat_sig
+                and (time.time() - last_cat_ts) < 43200
+            )
 
             def cap_reached() -> bool:
                 return max_session_images > 0 and self.status["images_queued"] >= max_session_images
 
-            # Fast Bootstrap for Balanced Mode: start downloading top local species within ~2 seconds
+            # Fast Bootstrap for empty/fresh vault: grab 1st image per top species immediately (stage extras)
             if (
                 mode in ("balanced", "both")
+                and not catalogue_fresh
                 and not cfg.get("reharvest_species", False)
                 and not self.stop_requested
                 and not cap_reached()
@@ -713,7 +1577,12 @@ class WildlifeVault:
                 self.status["phase"] = "bootstrapping"
                 existing_counts = {
                     r["taxon_id"]: r["c"]
-                    for r in self.conn.execute("SELECT taxon_id, COUNT(*) AS c FROM images GROUP BY taxon_id").fetchall()
+                    for r in self.conn.execute(
+                        "SELECT taxon_id, COUNT(*) AS c FROM images WHERE status IN ('completed', 'pending', 'downloading', 'staged') GROUP BY taxon_id"
+                    ).fetchall()
+                }
+                existing_pids = {
+                    r["photo_id"] for r in self.conn.execute("SELECT photo_id FROM images").fetchall()
                 }
                 for b_page in (1, 2):
                     if self.stop_requested or cap_reached():
@@ -735,40 +1604,36 @@ class WildlifeVault:
                     obs_list = obs_data.get("results", [])
                     if not obs_list:
                         break
-                    remaining = (
-                        max_session_images - self.status["images_queued"]
-                        if max_session_images > 0
-                        else None
-                    )
                     sp_rows, img_rows = self._extract_from_observations(
                         obs_list,
                         image_size=image_size,
                         s3_only=s3_only,
                         allowed_iconic=allowed_iconic_set,
                         license_filter=license_filter,
-                        max_images=remaining,
                         per_taxon_limit=per_species,
                         existing_taxon_counts=existing_counts,
+                        active_until_rank=1,
+                        existing_photo_ids=existing_pids,
                     )
+                    if max_session_images > 0:
+                        rem = max(0, max_session_images - self.status["images_queued"])
+                        kept = []
+                        pend = 0
+                        for ir in img_rows:
+                            if ir["status"] == "pending":
+                                if pend >= rem:
+                                    continue
+                                pend += 1
+                            kept.append(ir)
+                        img_rows = kept
                     self._upsert_species(sp_rows)
                     self.status["species_discovered"] += len(sp_rows)
                     inserted = self._enqueue_images(img_rows)
                     self.status["images_queued"] += inserted
-                    done_tids = [
-                        (sp["taxon_id"],)
-                        for sp in sp_rows
-                        if existing_counts.get(sp["taxon_id"], 0) >= per_species
-                    ]
-                    if done_tids:
-                        self.conn.executemany(
-                            "UPDATE species SET images_harvested = 1 WHERE taxon_id = ?",
-                            done_tids,
-                        )
-                        self.conn.commit()
                     self._push_status()
 
-            # 1. Catalogue species
-            if not cfg.get("skip_catalogue", False) and not self.stop_requested:
+            # 1. Catalogue species (skip if already catalogued recently with same filters)
+            if not cfg.get("skip_catalogue", False) and not catalogue_fresh and not self.stop_requested:
                 self.status["phase"] = "cataloguing"
                 for iconic in selected_iconic:
                     if self.stop_requested:
@@ -810,88 +1675,194 @@ class WildlifeVault:
                         if page * 500 >= total or page * 500 >= 10000:
                             break
                         page += 1
+                if not self.stop_requested:
+                    self.set_state("catalogue_sig", cat_sig)
+                    self.set_state("catalogue_ts", str(time.time()))
                 await self.persist_db()
 
-            # 2. Balanced Mode
+            catalogue_done.set()
+
+            # 2. Balanced Mode: Progressive rounds (1 image/species first, then 2, then 3, ...)
             if mode in ("balanced", "both") and not self.stop_requested and not cap_reached():
                 reharvest = bool(cfg.get("reharvest_species", False))
                 if reharvest:
-                    self.conn.execute("UPDATE species SET images_harvested = 0")
+                    self.conn.execute("UPDATE species SET images_harvested = 0, harvested_depth = 0")
                     self.conn.commit()
 
-                self.status["phase"] = "harvesting_balanced"
                 placeholders = ",".join("?" for _ in selected_iconic)
-                while not self.stop_requested and not cap_reached():
-                    unharvested = self.conn.execute(
-                        f"""
-                        SELECT taxon_id, scientific_name, common_name
-                        FROM species
-                        WHERE images_harvested = 0 AND iconic_taxon IN ({placeholders})
-                        ORDER BY observation_count DESC
-                        LIMIT 100
-                        """,
-                        selected_iconic,
-                    ).fetchall()
-                    if not unharvested:
+                existing_pids = {
+                    r["photo_id"] for r in self.conn.execute("SELECT photo_id FROM images").fetchall()
+                }
+
+                for round_num in range(1, per_species + 1):
+                    if self.stop_requested or cap_reached():
                         break
-                    for sp in unharvested:
-                        if self.stop_requested or cap_reached():
-                            break
-                        tid = sp["taxon_id"]
-                        already = 0
-                        if not reharvest:
-                            already = self.conn.execute(
-                                "SELECT COUNT(*) AS c FROM images WHERE taxon_id = ?",
-                                (tid,),
-                            ).fetchone()["c"]
-                        needed = per_species if reharvest else max(0, per_species - already)
-                        if needed == 0:
-                            self.conn.execute(
-                                "UPDATE species SET images_harvested = 1 WHERE taxon_id = ?",
-                                (tid,),
+                    self.status["phase"] = f"round_{round_num}_of_{per_species}"
+
+                    staged_rows = self.conn.execute(
+                        f"""
+                        SELECT photo_id
+                        FROM images
+                        WHERE status = 'staged'
+                          AND species_rank <= ?
+                          AND iconic_taxon IN ({placeholders})
+                        ORDER BY species_rank ASC, photo_id ASC
+                        """,
+                        [round_num, *selected_iconic],
+                    ).fetchall()
+                    if staged_rows:
+                        to_promote = [(r["photo_id"],) for r in staged_rows]
+                        if max_session_images > 0:
+                            rem = max(0, max_session_images - self.status["images_queued"])
+                            to_promote = to_promote[:rem]
+                        if to_promote:
+                            self.conn.executemany(
+                                "UPDATE images SET status = 'pending' WHERE photo_id = ?",
+                                to_promote,
                             )
                             self.conn.commit()
-                            continue
+                            self.status["images_queued"] += len(to_promote)
+                            self._work_event.set()
+                            self._push_status()
 
-                        label = sp["common_name"] or sp["scientific_name"]
-                        self.status["message"] = f"Fetching photos for {label}..."
+                    while not self.stop_requested and not cap_reached():
+                        need_species = self.conn.execute(
+                            f"""
+                            SELECT s.taxon_id, s.scientific_name, s.common_name
+                            FROM species s
+                            WHERE s.harvested_depth < ?
+                              AND s.iconic_taxon IN ({placeholders})
+                              AND (
+                                  SELECT COUNT(*) FROM images i
+                                  WHERE i.taxon_id = s.taxon_id
+                                    AND i.status IN ('completed', 'pending', 'downloading')
+                              ) < ?
+                            ORDER BY s.observation_count DESC
+                            LIMIT 100
+                            """,
+                            [round_num, *selected_iconic, round_num],
+                        ).fetchall()
+                        if not need_species:
+                            break
+
+                        for sp in need_species:
+                            if self.stop_requested or cap_reached():
+                                break
+                            tid = sp["taxon_id"]
+                            have_active = self.conn.execute(
+                                """
+                                SELECT COUNT(*) AS c FROM images
+                                WHERE taxon_id = ? AND status IN ('completed', 'pending', 'downloading')
+                                """,
+                                (tid,),
+                            ).fetchone()["c"]
+                            if have_active >= round_num:
+                                self.conn.execute(
+                                    "UPDATE species SET harvested_depth = MAX(harvested_depth, ?) WHERE taxon_id = ?",
+                                    (round_num, tid),
+                                )
+                                self.conn.commit()
+                                continue
+
+                            staged_sp = self.conn.execute(
+                                """
+                                SELECT photo_id FROM images
+                                WHERE taxon_id = ? AND status = 'staged'
+                                ORDER BY species_rank ASC, photo_id ASC
+                                LIMIT ?
+                                """,
+                                (tid, round_num - have_active),
+                            ).fetchall()
+                            if staged_sp:
+                                self.conn.executemany(
+                                    "UPDATE images SET status = 'pending' WHERE photo_id = ?",
+                                    [(r["photo_id"],) for r in staged_sp],
+                                )
+                                self.conn.commit()
+                                self.status["images_queued"] += len(staged_sp)
+                                self._work_event.set()
+                                have_active += len(staged_sp)
+                                if have_active >= round_num:
+                                    self.conn.execute(
+                                        "UPDATE species SET harvested_depth = MAX(harvested_depth, ?) WHERE taxon_id = ?",
+                                        (round_num, tid),
+                                    )
+                                    self.conn.commit()
+                                    self._push_status()
+                                    continue
+
+                            label = sp["common_name"] or sp["scientific_name"]
+                            self.status["message"] = f"Round {round_num}/{per_species}: Fetching photo for {label}..."
+                            self._push_status()
+
+                            total_known = self.conn.execute(
+                                "SELECT COUNT(*) AS c FROM images WHERE taxon_id = ? AND status IN ('completed', 'pending', 'downloading', 'staged')",
+                                (tid,),
+                            ).fetchone()["c"]
+                            obs_params = {
+                                **common_params,
+                                "taxon_id": tid,
+                                "photos": "true",
+                                "order_by": obs_order_by,
+                                "order": "desc",
+                                "per_page": min(max(per_species * 5, 16), 200),
+                            }
+                            obs_data = await self.api_get("/observations", obs_params)
+                            taxon_counts = {tid: total_known}
+                            _, img_rows = self._extract_from_observations(
+                                obs_data.get("results", []),
+                                image_size=image_size,
+                                s3_only=s3_only,
+                                allowed_iconic=allowed_iconic_set,
+                                license_filter=license_filter,
+                                per_taxon_limit=per_species,
+                                existing_taxon_counts=taxon_counts,
+                                active_until_rank=round_num,
+                                existing_photo_ids=existing_pids,
+                            )
+                            if max_session_images > 0:
+                                rem = max(0, max_session_images - self.status["images_queued"])
+                                kept = []
+                                pend = 0
+                                for ir in img_rows:
+                                    if ir["status"] == "pending":
+                                        if pend >= rem:
+                                            continue
+                                        pend += 1
+                                    kept.append(ir)
+                                img_rows = kept
+
+                            if img_rows:
+                                inserted = self._enqueue_images(img_rows)
+                                self.status["images_queued"] += inserted
+
+                            new_depth = per_species if taxon_counts.get(tid, 0) < per_species else round_num
+                            self.conn.execute(
+                                """
+                                UPDATE species
+                                SET harvested_depth = MAX(harvested_depth, ?),
+                                    images_harvested = CASE WHEN MAX(harvested_depth, ?) >= ? THEN 1 ELSE images_harvested END
+                                WHERE taxon_id = ?
+                                """,
+                                (new_depth, new_depth, per_species, tid),
+                            )
+                            self.conn.commit()
+                            self._push_status()
+
+                    if round_num < per_species and not self.stop_requested and not cap_reached():
+                        self.status["message"] = (
+                            f"Round {round_num}/{per_species}: finishing downloads before round {round_num + 1}..."
+                        )
                         self._push_status()
-                        obs_params = {
-                            **common_params,
-                            "taxon_id": tid,
-                            "photos": "true",
-                            "order_by": obs_order_by,
-                            "order": "desc",
-                            "per_page": min(max(needed * 4, 10), 200),
-                        }
-                        obs_data = await self.api_get("/observations", obs_params)
-                        remaining = (
-                            max_session_images - self.status["images_queued"]
-                            if max_session_images > 0
-                            else needed
-                        )
-                        _, img_rows = self._extract_from_observations(
-                            obs_data.get("results", []),
-                            image_size=image_size,
-                            s3_only=s3_only,
-                            allowed_iconic=allowed_iconic_set,
-                            license_filter=license_filter,
-                            max_images=min(needed, remaining),
-                        )
-                        if img_rows:
-                            inserted = self._enqueue_images(img_rows)
-                            self.status["images_queued"] += inserted
-                        self.conn.execute(
-                            "UPDATE species SET images_harvested = 1 WHERE taxon_id = ?",
-                            (tid,),
-                        )
-                        self.conn.commit()
-                        self._push_status()
+                        await self._wait_for_pending_drain(max_retries)
 
             # 3. Firehose Mode
             if mode in ("firehose", "both") and not self.stop_requested and not cap_reached():
                 self.status["phase"] = "harvesting_firehose"
                 cursor = int(self.get_state("firehose_id_above", "0") or "0")
+                existing_pids = {
+                    r["photo_id"] for r in self.conn.execute("SELECT photo_id FROM images").fetchall()
+                }
                 for p_idx in range(1, max_firehose_pages + 1):
                     if self.stop_requested or cap_reached():
                         break
@@ -926,6 +1897,7 @@ class WildlifeVault:
                         allowed_iconic=allowed_iconic_set,
                         license_filter=license_filter,
                         max_images=remaining,
+                        existing_photo_ids=existing_pids,
                     )
                     self._upsert_species(sp_rows)
                     self.status["species_discovered"] += len(sp_rows)
@@ -939,18 +1911,27 @@ class WildlifeVault:
             self.status["message"] = f"Error: {exc}"
         finally:
             producer_done.set()
+            catalogue_done.set()
             self._work_event.set()
+            self._wiki_event.set()
             self.status["phase"] = "draining_downloads"
-            self.status["message"] = "Finishing queued image downloads..."
+            self.status["message"] = "Finishing queued downloads..."
             self._push_status()
             await dl_task
+            if wiki_task:
+                if not wiki_task.done() and not self.stop_requested:
+                    self.status["phase"] = "wiki_sync"
+                    self.status["message"] = "Finishing Wikipedia content..."
+                    self._push_status()
+                await wiki_task
             await self.persist_db()
             self.running = False
             self.status["running"] = False
             self.status["phase"] = "stopped" if self.stop_requested else "completed"
             self.status["message"] = (
-                f"Done: {self.status['images_downloaded']} images persisted "
-                f"({self.status['images_cors_skipped']} CORS-skipped, {self.status['images_failed']} failed)."
+                f"Done: {self.status['images_downloaded']} new images saved "
+                f"({self.status['images_cors_skipped']} CORS-skipped, {self.status['images_failed']} failed), "
+                f"{self.status['wiki_fetched']} wiki cached."
             )
             self._push_status()
 
@@ -964,11 +1945,15 @@ class WildlifeVault:
             FROM images
             """
         ).fetchone()
+        wiki_count = self.conn.execute(
+            "SELECT COUNT(*) AS c FROM species_wiki WHERE status = 'completed'"
+        ).fetchone()["c"]
         return json.dumps(
             {
                 "total_species": sp_count,
                 "completed_images": row["completed"] or 0,
                 "total_bytes": row["total_bytes"] or 0,
+                "wiki_count": wiki_count,
             }
         )
 
@@ -1005,8 +1990,11 @@ class WildlifeVault:
         total = self.conn.execute(f"SELECT COUNT(*) AS c FROM species s {where_sql}", params).fetchone()["c"]
         rows = self.conn.execute(
             f"""
-            SELECT s.*
+            SELECT s.*,
+                   w.wiki_description,
+                   w.status AS wiki_status
             FROM species s
+            LEFT JOIN species_wiki w ON w.taxon_id = s.taxon_id
             {where_sql}
             ORDER BY {order_sql}
             LIMIT ? OFFSET ?
@@ -1015,22 +2003,37 @@ class WildlifeVault:
         ).fetchall()
         return json.dumps({"total": total, "items": [dict(r) for r in rows]})
 
+    def _format_wiki_row(self, w: sqlite3.Row | None) -> dict | None:
+        if not w:
+            return None
+        d = dict(w)
+        try:
+            d["sections"] = json.loads(d.pop("wiki_sections_json") or "[]")
+        except Exception:
+            d["sections"] = []
+        return d
+
     def species_detail_json(self, taxon_id: int) -> str:
         sp = self.conn.execute("SELECT * FROM species WHERE taxon_id = ?", (taxon_id,)).fetchone()
         if not sp:
             return json.dumps(None)
         imgs = self.conn.execute(
             """
-            SELECT photo_id, observation_id, source_url, license_code, attribution, file_size_bytes, status
+            SELECT photo_id, observation_id, source_url, license_code, attribution, file_size_bytes, species_rank, status
             FROM images
-            WHERE taxon_id = ?
-            ORDER BY CASE WHEN status = 'completed' THEN 0 ELSE 1 END, photo_id ASC
+            WHERE taxon_id = ? AND status != 'staged'
+            ORDER BY CASE status WHEN 'completed' THEN 0 WHEN 'pending' THEN 1 WHEN 'downloading' THEN 2 ELSE 3 END,
+                     species_rank ASC, photo_id ASC
             LIMIT 90
             """,
             (taxon_id,),
         ).fetchall()
+        wiki_row = self.conn.execute(
+            "SELECT * FROM species_wiki WHERE taxon_id = ?", (taxon_id,)
+        ).fetchone()
         res = dict(sp)
         res["images"] = [dict(r) for r in imgs]
+        res["wiki"] = self._format_wiki_row(wiki_row)
         return json.dumps(res)
 
 
@@ -1056,29 +2059,32 @@ vault = WildlifeVault()
     const tpl = html.define({ Errored, For, Show });
 
     const DB_NAME = "DFWWildlifeVaultDB";
-    const DB_VERSION = 1;
+    const DB_VERSION = 2;
     let idb = null;
     let pyodide = null;
-    let diskDirHandle = null;
     let memoryMode = false;
     const memoryMeta = new Map();
     const memoryImages = new Map();
+    const memoryWikiImages = new Map();
+    const memoryUrlBlobs = new Map();
     const hotImageCache = new Map();
+    const hotWikiCache = new Map();
+    const hotUrlCache = new Map();
+    const corsBlockedUrls = new Set();
     const HOT_CACHE_LIMIT = 250;
-    const dirHandleCache = new Map();
 
     let idbWriteQueue = [];
     let idbFlushTimer = null;
     let idbFlushPromise = null;
 
-    function putHotCache(photoId, blob) {
-      if (hotImageCache.has(photoId)) {
-        hotImageCache.delete(photoId);
-      } else if (hotImageCache.size >= HOT_CACHE_LIMIT) {
-        const oldestKey = hotImageCache.keys().next().value;
-        hotImageCache.delete(oldestKey);
+    function putCacheEntry(cache, key, blob) {
+      if (cache.has(key)) {
+        cache.delete(key);
+      } else if (cache.size >= HOT_CACHE_LIMIT) {
+        const oldestKey = cache.keys().next().value;
+        cache.delete(oldestKey);
       }
-      hotImageCache.set(photoId, blob);
+      cache.set(key, blob);
     }
 
     function flushIdbQueue() {
@@ -1138,26 +2144,38 @@ vault = WildlifeVault()
       });
     }
 
-    async function writeBlobToDisk(relPath, blob) {
-      if (!diskDirHandle || !relPath) return;
-      try {
-        const parts = relPath.split("/");
-        const dirKey = parts.slice(0, -1).join("/");
-        let dir = dirHandleCache.get(dirKey);
-        if (!dir) {
-          dir = diskDirHandle;
-          for (let i = 0; i < parts.length - 1; i++) {
-            dir = await dir.getDirectoryHandle(parts[i], { create: true });
-          }
-          dirHandleCache.set(dirKey, dir);
+    function idbGet(storeName, key) {
+      if (memoryMode || !idb) return Promise.resolve(null);
+      return new Promise((resolve) => {
+        try {
+          const tx = idb.transaction(storeName, "readonly");
+          const req = tx.objectStore(storeName).get(key);
+          req.onsuccess = () => resolve(req.result || null);
+          req.onerror = () => resolve(null);
+        } catch {
+          resolve(null);
         }
-        const fh = await dir.getFileHandle(parts[parts.length - 1], { create: true });
-        const w = await fh.createWritable();
-        await w.write(blob);
-        await w.close();
-      } catch (e) {
-        console.warn("Disk image write failed:", e);
-      }
+      });
+    }
+
+    function idbPut(storeName, value, key) {
+      if (memoryMode || !idb) return Promise.resolve();
+      return new Promise((resolve, reject) => {
+        try {
+          const tx = idb.transaction(storeName, "readwrite");
+          const store = tx.objectStore(storeName);
+          if (key !== undefined) {
+            store.put(value, key);
+          } else {
+            store.put(value);
+          }
+          tx.oncomplete = () => resolve();
+          tx.onerror = () => reject(tx.error);
+          tx.onabort = () => reject(tx.error);
+        } catch (err) {
+          reject(err);
+        }
+      });
     }
 
     const VaultStorage = {
@@ -1197,6 +2215,12 @@ vault = WildlifeVault()
               const imgStore = db.createObjectStore("images", { keyPath: "photo_id" });
               imgStore.createIndex("taxon_id", "taxon_id", { unique: false });
             }
+            if (!db.objectStoreNames.contains("wiki_images")) {
+              db.createObjectStore("wiki_images", { keyPath: "taxon_id" });
+            }
+            if (!db.objectStoreNames.contains("url_blobs")) {
+              db.createObjectStore("url_blobs", { keyPath: "url" });
+            }
           };
 
           req.onsuccess = () => {
@@ -1227,43 +2251,60 @@ vault = WildlifeVault()
         });
       },
 
-      async loadSqliteBytes() {
-        if (memoryMode || !idb) {
-          return memoryMeta.get("sqlite_db") || null;
+      async flushAllPending() {
+        while (idbWriteQueue.length > 0 || idbFlushPromise) {
+          await flushIdbQueue();
         }
-        return new Promise((resolve, reject) => {
-          const tx = idb.transaction("meta", "readonly");
-          const req = tx.objectStore("meta").get("sqlite_db");
-          req.onsuccess = () => resolve(req.result || null);
-          req.onerror = () => reject(req.error);
-        });
+      },
+
+      async loadMeta(key) {
+        if (memoryMode || !idb) {
+          return memoryMeta.get(key) ?? null;
+        }
+        return idbGet("meta", key);
+      },
+
+      async saveMeta(key, value) {
+        if (memoryMode || !idb) {
+          memoryMeta.set(key, value);
+          return;
+        }
+        await idbPut("meta", value, key);
+      },
+
+      async loadSqliteBytes() {
+        return this.loadMeta("sqlite_db");
       },
 
       async saveSqliteBytes(uint8Array) {
+        await this.flushAllPending();
         const copy = new Uint8Array(uint8Array);
         if (memoryMode || !idb) {
           memoryMeta.set("sqlite_db", copy);
         } else {
-          await new Promise((resolve, reject) => {
-            const tx = idb.transaction("meta", "readwrite");
-            tx.objectStore("meta").put(copy, "sqlite_db");
-            tx.oncomplete = () => resolve();
-            tx.onerror = () => reject(tx.error);
-          });
-        }
-        if (diskDirHandle) {
-          try {
-            const fh = await diskDirHandle.getFileHandle("dfw_wildlife.sqlite", { create: true });
-            const w = await fh.createWritable();
-            await w.write(copy);
-            await w.close();
-          } catch (e) {
-            console.warn("Disk SQLite write skipped:", e);
-          }
+          await idbPut("meta", copy, "sqlite_db");
         }
       },
 
-      async fetchAndSaveImage(photoId, taxonId, url, relPath) {
+      async fetchAndSaveImage(photoId, taxonId, url) {
+        const hot = hotImageCache.get(photoId);
+        if (hot && hot.size > 0) {
+          return hot.size;
+        }
+        if (memoryMode || !idb) {
+          const existingMem = memoryImages.get(photoId);
+          if (existingMem?.blob && existingMem.blob.size > 0) {
+            putCacheEntry(hotImageCache, photoId, existingMem.blob);
+            return existingMem.blob.size;
+          }
+        } else {
+          const existingIdb = await idbGet("images", photoId);
+          if (existingIdb?.blob && existingIdb.blob.size > 0) {
+            putCacheEntry(hotImageCache, photoId, existingIdb.blob);
+            return existingIdb.blob.size;
+          }
+        }
+
         const resp = await fetch(url, { mode: "cors" });
         if (!resp.ok) {
           throw new Error(`HTTP ${resp.status}`);
@@ -1273,7 +2314,7 @@ vault = WildlifeVault()
           throw new Error("Empty body");
         }
 
-        putHotCache(photoId, blob);
+        putCacheEntry(hotImageCache, photoId, blob);
 
         if (memoryMode || !idb) {
           memoryImages.set(photoId, { photo_id: photoId, taxon_id: taxonId, blob });
@@ -1281,9 +2322,6 @@ vault = WildlifeVault()
           await enqueueIdbPut({ photo_id: photoId, taxon_id: taxonId, blob });
         }
 
-        if (diskDirHandle && relPath) {
-          await writeBlobToDisk(relPath, blob);
-        }
         return blob.size;
       },
 
@@ -1297,32 +2335,125 @@ vault = WildlifeVault()
           const entry = memoryImages.get(photoId);
           return entry?.blob ? URL.createObjectURL(entry.blob) : null;
         }
-        return new Promise((resolve) => {
-          const tx = idb.transaction("images", "readonly");
-          const req = tx.objectStore("images").get(photoId);
-          req.onsuccess = () => {
-            if (req.result && req.result.blob) {
-              putHotCache(photoId, req.result.blob);
-              resolve(URL.createObjectURL(req.result.blob));
-            } else {
-              resolve(null);
-            }
-          };
-          req.onerror = () => resolve(null);
-        });
+        const res = await idbGet("images", photoId);
+        if (res?.blob) {
+          putCacheEntry(hotImageCache, photoId, res.blob);
+          return URL.createObjectURL(res.blob);
+        }
+        return null;
+      },
+
+      async fetchAndSaveWikiThumb(taxonId, url) {
+        if (!taxonId || !url) return 0;
+        const hot = hotWikiCache.get(taxonId);
+        if (hot && hot.size > 0) return hot.size;
+
+        if (memoryMode || !idb) {
+          const existingMem = memoryWikiImages.get(taxonId);
+          if (existingMem?.blob && existingMem.blob.size > 0) {
+            putCacheEntry(hotWikiCache, taxonId, existingMem.blob);
+            return existingMem.blob.size;
+          }
+        } else {
+          const existingIdb = await idbGet("wiki_images", taxonId);
+          if (existingIdb?.blob && existingIdb.blob.size > 0) {
+            putCacheEntry(hotWikiCache, taxonId, existingIdb.blob);
+            return existingIdb.blob.size;
+          }
+        }
+
+        const resp = await fetch(url, { mode: "cors" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        const blob = await resp.blob();
+        if (!blob || blob.size === 0) throw new Error("Empty body");
+
+        putCacheEntry(hotWikiCache, taxonId, blob);
+        if (memoryMode || !idb) {
+          memoryWikiImages.set(taxonId, { taxon_id: taxonId, blob });
+        } else {
+          await idbPut("wiki_images", { taxon_id: taxonId, blob });
+        }
+        return blob.size;
+      },
+
+      async getWikiImageBlobURL(taxonId) {
+        if (!taxonId) return null;
+        const cached = hotWikiCache.get(taxonId);
+        if (cached) return URL.createObjectURL(cached);
+        if (memoryMode || !idb) {
+          const entry = memoryWikiImages.get(taxonId);
+          return entry?.blob ? URL.createObjectURL(entry.blob) : null;
+        }
+        const res = await idbGet("wiki_images", taxonId);
+        if (res?.blob) {
+          putCacheEntry(hotWikiCache, taxonId, res.blob);
+          return URL.createObjectURL(res.blob);
+        }
+        return null;
+      },
+
+      async getOrCacheUrlBlobURL(url) {
+        if (!url) return null;
+        const cached = hotUrlCache.get(url);
+        if (cached) return URL.createObjectURL(cached);
+
+        if (memoryMode || !idb) {
+          const entry = memoryUrlBlobs.get(url);
+          if (entry?.blob) {
+            putCacheEntry(hotUrlCache, url, entry.blob);
+            return URL.createObjectURL(entry.blob);
+          }
+        } else {
+          const res = await idbGet("url_blobs", url);
+          if (res?.blob) {
+            putCacheEntry(hotUrlCache, url, res.blob);
+            return URL.createObjectURL(res.blob);
+          }
+        }
+
+        if (corsBlockedUrls.has(url)) return null;
+
+        try {
+          const resp = await fetch(url, { mode: "cors" });
+          if (!resp.ok) {
+            corsBlockedUrls.add(url);
+            return null;
+          }
+          const blob = await resp.blob();
+          if (!blob || blob.size === 0) {
+            corsBlockedUrls.add(url);
+            return null;
+          }
+          putCacheEntry(hotUrlCache, url, blob);
+          if (memoryMode || !idb) {
+            memoryUrlBlobs.set(url, { url, blob });
+          } else {
+            await idbPut("url_blobs", { url, blob });
+          }
+          return URL.createObjectURL(blob);
+        } catch {
+          corsBlockedUrls.add(url);
+          return null;
+        }
       },
 
       async clearAll() {
-        await flushIdbQueue();
+        await this.flushAllPending();
         hotImageCache.clear();
+        hotWikiCache.clear();
+        hotUrlCache.clear();
+        corsBlockedUrls.clear();
         memoryMeta.clear();
         memoryImages.clear();
-        dirHandleCache.clear();
+        memoryWikiImages.clear();
+        memoryUrlBlobs.clear();
         if (memoryMode || !idb) return;
         return new Promise((resolve, reject) => {
-          const tx = idb.transaction(["meta", "images"], "readwrite");
+          const tx = idb.transaction(["meta", "images", "wiki_images", "url_blobs"], "readwrite");
           tx.objectStore("meta").clear();
           tx.objectStore("images").clear();
+          tx.objectStore("wiki_images").clear();
+          tx.objectStore("url_blobs").clear();
           tx.oncomplete = () => resolve();
           tx.onerror = () => reject(tx.error);
         });
@@ -1356,25 +2487,125 @@ vault = WildlifeVault()
       { value: "Hunt County, TX", label: "Hunt" },
     ];
 
+    function escapeHtml(str) {
+      return String(str ?? "")
+        .replace(/&/g, "&amp;")
+        .replace(/</g, "&lt;")
+        .replace(/>/g, "&gt;");
+    }
+
+    function plainTextToHtml(text) {
+      if (!text) return "";
+      return text
+        .split(/\n\n+/)
+        .map((p) => p.trim())
+        .filter(Boolean)
+        .map((p) => `<p>${escapeHtml(p)}</p>`)
+        .join("");
+    }
+
+    function legacySectionToHtml(sec) {
+      if (sec?.html) return sec.html;
+      const parts = [];
+      for (const blk of sec?.blocks || []) {
+        if (blk.subtitle) parts.push(`<h4>${escapeHtml(blk.subtitle)}</h4>`);
+        for (const para of blk.paragraphs || []) {
+          parts.push(`<p>${escapeHtml(para)}</p>`);
+        }
+      }
+      return parts.join("");
+    }
+
+    function WikiHtml(props) {
+      let el;
+      createEffect(
+        () => props.html,
+        (htmlStr) => {
+          if (el) el.innerHTML = htmlStr || "";
+        }
+      );
+      return tpl`
+        <div
+          ref=${(node) => {
+            el = node;
+            if (node) node.innerHTML = props.html || "";
+          }}
+          class=${() => `wiki-content ${props.class || ""}`}
+        ></div>
+      `;
+    }
+
     function VaultImage(props) {
       const [blobUrl, setBlobUrl] = createSignal(null);
+      const [directFallback, setDirectFallback] = createSignal("");
 
       createEffect(
-        () => props.photoId,
-        (photoId) => {
+        () => [props.photoId, props.wikiTaxonId, props.fallbackUrl],
+        ([photoId, wikiTaxonId, fallbackUrl]) => {
           let cancelled = false;
           let createdUrl = null;
           setBlobUrl(null);
-          if (photoId) {
-            VaultStorage.getImageBlobURL(photoId).then((url) => {
+          setDirectFallback("");
+
+          (async () => {
+            if (photoId) {
+              const url = await VaultStorage.getImageBlobURL(photoId);
               if (cancelled) {
                 if (url) URL.revokeObjectURL(url);
                 return;
               }
-              createdUrl = url;
-              setBlobUrl(url);
-            });
-          }
+              if (url) {
+                createdUrl = url;
+                setBlobUrl(url);
+                return;
+              }
+            }
+
+            if (wikiTaxonId) {
+              const wUrl = await VaultStorage.getWikiImageBlobURL(wikiTaxonId);
+              if (cancelled) {
+                if (wUrl) URL.revokeObjectURL(wUrl);
+                return;
+              }
+              if (wUrl) {
+                createdUrl = wUrl;
+                setBlobUrl(wUrl);
+                return;
+              }
+              if (fallbackUrl) {
+                try {
+                  await VaultStorage.fetchAndSaveWikiThumb(wikiTaxonId, fallbackUrl);
+                  const savedUrl = await VaultStorage.getWikiImageBlobURL(wikiTaxonId);
+                  if (cancelled) {
+                    if (savedUrl) URL.revokeObjectURL(savedUrl);
+                    return;
+                  }
+                  if (savedUrl) {
+                    createdUrl = savedUrl;
+                    setBlobUrl(savedUrl);
+                    return;
+                  }
+                } catch {
+                  // fall through
+                }
+              }
+            }
+
+            if (fallbackUrl) {
+              const cachedUrl = await VaultStorage.getOrCacheUrlBlobURL(fallbackUrl);
+              if (cancelled) {
+                if (cachedUrl) URL.revokeObjectURL(cachedUrl);
+                return;
+              }
+              if (cachedUrl) {
+                createdUrl = cachedUrl;
+                setBlobUrl(cachedUrl);
+              } else {
+                setDirectFallback(fallbackUrl);
+              }
+            }
+          })();
+
           return () => {
             cancelled = true;
             if (createdUrl) URL.revokeObjectURL(createdUrl);
@@ -1382,13 +2613,13 @@ vault = WildlifeVault()
         }
       );
 
-      const src = createMemo(() => blobUrl() || props.fallbackUrl || "");
+      const src = createMemo(() => blobUrl() || directFallback() || "");
       const isLocal = createMemo(() => Boolean(blobUrl()));
 
       return tpl`
         <Show
           when=${() => src()}
-          fallback=${() => tpl`<span class="text-xs">No preview</span>`}
+          fallback=${() => tpl`<span class="text-xs text-neutral-500">No preview</span>`}
         >
           ${(resolvedSrc) => tpl`
             <img
@@ -1405,16 +2636,17 @@ vault = WildlifeVault()
     let bootStarted = false;
 
     function App() {
+      const [theme, setTheme] = createSignal("dark");
       const [pyReady, setPyReady] = createSignal(false);
       const [pyBadge, setPyBadge] = createSignal("[Loading Pyodide...]");
       const [storageBackend, setStorageBackend] = createSignal("IndexedDB");
-      const [diskFolderName, setDiskFolderName] = createSignal(null);
       const [statusNotice, setStatusNotice] = createSignal("Initializing Pyodide...");
 
       const [stats, setStats] = createStore({
         total_species: 0,
         completed_images: 0,
         total_bytes: 0,
+        wiki_count: 0,
       });
 
       const [syncStatus, setSyncStatus] = createStore({
@@ -1427,6 +2659,7 @@ vault = WildlifeVault()
         images_cors_skipped: 0,
         images_failed: 0,
         bytes_downloaded: 0,
+        wiki_fetched: 0,
       });
 
       const [syncConfig, setSyncConfig] = createStore({
@@ -1435,6 +2668,7 @@ vault = WildlifeVault()
         image_size: "medium",
         workers: 24,
         s3_only: true,
+        fetch_wiki: true,
         quality_grade: "research",
         rank: "species",
         origin_filter: "all",
@@ -1473,6 +2707,20 @@ vault = WildlifeVault()
       });
 
       const [detailSpecies, setDetailSpecies] = createSignal(null);
+      const [wikiLoading, setWikiLoading] = createSignal(false);
+
+      function applyTheme(nextTheme) {
+        const isDark = nextTheme !== "light";
+        const resolved = isDark ? "dark" : "light";
+        setTheme(resolved);
+        document.documentElement.classList.toggle("dark", isDark);
+      }
+
+      function toggleTheme() {
+        const next = theme() === "dark" ? "light" : "dark";
+        applyTheme(next);
+        VaultStorage.saveMeta("ui_theme", next).catch(() => {});
+      }
 
       const progressPct = createMemo(() => {
         if (syncStatus.images_queued > 0) {
@@ -1492,7 +2740,7 @@ vault = WildlifeVault()
         return (
           `[${syncStatus.phase}] ${syncStatus.message} | Species: ${syncStatus.species_discovered}, ` +
           `Queued: ${syncStatus.images_queued}, Downloaded: ${syncStatus.images_downloaded} (${mb} MB), ` +
-          `CORS-skipped: ${syncStatus.images_cors_skipped}, Failed: ${syncStatus.images_failed}`
+          `Wiki: ${syncStatus.wiki_fetched}, CORS-skipped: ${syncStatus.images_cors_skipped}, Failed: ${syncStatus.images_failed}`
         );
       });
 
@@ -1505,6 +2753,7 @@ vault = WildlifeVault()
           draft.total_species = next.total_species;
           draft.completed_images = next.completed_images;
           draft.total_bytes = next.total_bytes;
+          draft.wiki_count = next.wiki_count || 0;
         });
       }
 
@@ -1659,8 +2908,10 @@ vault = WildlifeVault()
       window.updateSyncUI = (statusObj) => {
         const prevDiscovered = syncStatus.species_discovered;
         const prevDownloaded = syncStatus.images_downloaded;
+        const prevWiki = syncStatus.wiki_fetched;
         const nextDiscovered = statusObj.species_discovered ?? 0;
         const nextDownloaded = statusObj.images_downloaded ?? 0;
+        const nextWiki = statusObj.wiki_fetched ?? 0;
         const isRunning = Boolean(statusObj.running);
 
         setSyncStatus((draft) => {
@@ -1673,12 +2924,17 @@ vault = WildlifeVault()
           draft.images_cors_skipped = statusObj.images_cors_skipped ?? 0;
           draft.images_failed = statusObj.images_failed ?? 0;
           draft.bytes_downloaded = statusObj.bytes_downloaded ?? 0;
+          draft.wiki_fetched = nextWiki;
         });
         setStatusNotice(null);
 
         if (!isRunning) {
           scheduleLiveRefresh(true);
-        } else if (nextDownloaded !== prevDownloaded || nextDiscovered !== prevDiscovered) {
+        } else if (
+          nextDownloaded !== prevDownloaded ||
+          nextDiscovered !== prevDiscovered ||
+          nextWiki !== prevWiki
+        ) {
           scheduleLiveRefresh(false);
         }
       };
@@ -1708,6 +2964,18 @@ vault = WildlifeVault()
         }
       );
 
+      let configSaveTimer = null;
+      createEffect(
+        () => JSON.stringify(snapshot(syncConfig)),
+        (cfgStr) => {
+          if (!pyReady()) return;
+          if (configSaveTimer) clearTimeout(configSaveTimer);
+          configSaveTimer = setTimeout(() => {
+            VaultStorage.saveMeta("sync_config", JSON.parse(cfgStr)).catch(() => {});
+          }, 300);
+        }
+      );
+
       async function boot() {
         if (bootStarted) return;
         bootStarted = true;
@@ -1719,6 +2987,24 @@ vault = WildlifeVault()
               ? `Memory (${storageInfo.reason})`
               : "IndexedDB"
           );
+
+          const savedTheme = await VaultStorage.loadMeta("ui_theme");
+          if (savedTheme === "light" || savedTheme === "dark") {
+            applyTheme(savedTheme);
+          } else {
+            applyTheme("dark");
+          }
+
+          const savedCfg = await VaultStorage.loadMeta("sync_config");
+          if (savedCfg && typeof savedCfg === "object") {
+            setSyncConfig((draft) => {
+              for (const k of Object.keys(draft)) {
+                if (k in savedCfg && k !== "reharvest_species") {
+                  draft[k] = savedCfg[k];
+                }
+              }
+            });
+          }
 
           if (typeof globalThis.loadPyodide !== "function") {
             throw new Error("Pyodide script failed to load");
@@ -1737,15 +3023,15 @@ vault = WildlifeVault()
           const pyCode = document.getElementById("py-engine").textContent;
           await pyodide.runPythonAsync(pyCode);
 
-          setStatusNotice("Loading saved vault...");
+          setStatusNotice("Loading saved vault from IndexedDB...");
           const savedDb = await VaultStorage.loadSqliteBytes();
           pyodide.globals.set("_saved_db", savedDb);
           pyodide.runPython("vault.init_db(_saved_db)");
 
           setPyBadge("[Pyodide Ready]");
-          setStatusNotice("Ready. Starting sync...");
           refreshStats();
           setPyReady(true);
+          setStatusNotice("Vault loaded. Starting sync...");
           startSync();
         } catch (err) {
           setPyBadge("[Boot Error]");
@@ -1761,6 +3047,18 @@ vault = WildlifeVault()
           }
         };
         window.addEventListener("keydown", onKeyDown);
+
+        const onVisibilityChange = () => {
+          if (document.visibilityState === "hidden" && pyReady() && pyodide) {
+            try {
+              const bytes = pyodide.runPython("vault.get_db_bytes()");
+              VaultStorage.saveSqliteBytes(bytes).catch(() => {});
+            } catch {
+              // ignore
+            }
+          }
+        };
+        document.addEventListener("visibilitychange", onVisibilityChange);
 
         let sentinelObserver = null;
         const sentinel = document.getElementById("scroll-sentinel");
@@ -1785,6 +3083,7 @@ vault = WildlifeVault()
 
         return () => {
           window.removeEventListener("keydown", onKeyDown);
+          document.removeEventListener("visibilitychange", onVisibilityChange);
           window.removeEventListener("resize", onScrollOrResize);
           sentinelObserver?.disconnect();
         };
@@ -1803,22 +3102,6 @@ vault = WildlifeVault()
             draft[field].splice(idx, 1);
           }
         });
-      }
-
-      async function linkDiskFolder() {
-        if (!window.showDirectoryPicker) {
-          alert(
-            "File System Access API requires Chrome/Edge over http://localhost or https://. Browser IndexedDB persistence is already active."
-          );
-          return;
-        }
-        try {
-          diskDirHandle = await window.showDirectoryPicker({ mode: "readwrite" });
-          dirHandleCache.clear();
-          setDiskFolderName(diskDirHandle.name);
-        } catch (e) {
-          if (e.name !== "AbortError") console.error(e);
-        }
       }
 
       function exportSqlite() {
@@ -1847,6 +3130,7 @@ vault = WildlifeVault()
           "observation_count",
           "local_image_count",
           "wikipedia_url",
+          "wiki_description",
         ];
         const csvEsc = (v) => `"${String(v ?? "").replace(/"/g, '""')}"`;
         const lines = [headers.join(",")];
@@ -1870,7 +3154,7 @@ vault = WildlifeVault()
 
       async function clearVault() {
         if (!pyodide || syncStatus.running) return;
-        if (!confirm("Delete all locally persisted wildlife metadata and images from IndexedDB?")) return;
+        if (!confirm("Delete all locally persisted wildlife metadata, images, and Wikipedia content from IndexedDB?")) return;
         await VaultStorage.clearAll();
         pyodide.runPython("vault.init_db(None)");
         setSpeciesState((draft) => {
@@ -1889,57 +3173,98 @@ vault = WildlifeVault()
         pyodide.runPythonAsync("asyncio.ensure_future(vault.run_sync(_sync_cfg_json))");
       }
 
+      function syncWikiOnly() {
+        if (!pyodide || syncStatus.running) return;
+        pyodide.runPythonAsync("asyncio.ensure_future(vault.sync_wiki_only())");
+      }
+
       function stopSync() {
         if (!pyodide) return;
         pyodide.runPython("vault.request_stop()");
+      }
+
+      async function fetchWikiForDetail(taxonId, force = false) {
+        if (!pyodide) return;
+        setWikiLoading(true);
+        try {
+          pyodide.globals.set("_wiki_tid", taxonId);
+          pyodide.globals.set("_wiki_force", Boolean(force));
+          await pyodide.runPythonAsync("await vault.fetch_species_wiki(_wiki_tid, _wiki_force)");
+          if (detailSpecies()?.taxon_id === taxonId) {
+            pyodide.globals.set("_detail_tid", taxonId);
+            const updated = JSON.parse(pyodide.runPython("vault.species_detail_json(_detail_tid)"));
+            if (updated) setDetailSpecies(updated);
+          }
+          refreshStats();
+          refreshSpeciesGrid();
+        } catch (err) {
+          console.error("Wikipedia fetch failed:", err);
+        } finally {
+          setWikiLoading(false);
+        }
       }
 
       function openDetail(taxonId) {
         if (!pyodide) return;
         pyodide.globals.set("_detail_tid", taxonId);
         const sp = JSON.parse(pyodide.runPython("vault.species_detail_json(_detail_tid)"));
-        if (sp) setDetailSpecies(sp);
+        if (!sp) return;
+        setDetailSpecies(sp);
+
+        const w = sp.wiki;
+        const needsFull = !w || (w.status !== "not_found" && (!w.has_full || !w.wiki_lead_html || w.status !== "completed"));
+        const needsThumb = Boolean(w?.wiki_thumbnail_url && !w?.wiki_thumb_cached);
+        if (needsFull || needsThumb) {
+          fetchWikiForDetail(taxonId, false);
+        }
       }
 
+      const inputCls = "border border-neutral-300 dark:border-neutral-700 bg-white dark:bg-neutral-900 text-neutral-900 dark:text-neutral-100";
+      const btnCls = "border border-neutral-300 dark:border-neutral-700 hover:bg-neutral-100 dark:hover:bg-neutral-900 disabled:opacity-40";
+
       return tpl`
-        <header class="border-b pb-2 mb-4 flex flex-wrap justify-between items-baseline gap-2">
+        <header class="border-b border-neutral-300 dark:border-neutral-800 pb-2 mb-4 flex flex-wrap justify-between items-baseline gap-2">
           <div>
             <h1 class="text-lg font-bold">DFW Wildlife Vault</h1>
-            <p class="text-xs">North Texas Animalia Catalogue (Plants Excluded)</p>
+            <p class="text-xs text-neutral-600 dark:text-neutral-400">North Texas Animalia Catalogue (Plants Excluded)</p>
           </div>
-          <div class="flex flex-wrap gap-3 text-xs">
+          <div class="flex flex-wrap items-center gap-3 text-xs">
             <span>Species: <strong>${() => stats.total_species.toLocaleString()}</strong></span>
             <span>Images: <strong>${() => stats.completed_images.toLocaleString()}</strong></span>
+            <span>Wiki: <strong>${() => stats.wiki_count.toLocaleString()}</strong></span>
             <span>Stored: <strong>${() => `${(stats.total_bytes / (1024 * 1024)).toFixed(1)} MB`}</strong></span>
-            <span>${pyBadge}</span>
+            <span class="text-neutral-600 dark:text-neutral-400">${pyBadge}</span>
+            <button
+              type="button"
+              onClick=${(_e) => toggleTheme()}
+              class=${`${btnCls} px-2 py-0.5`}
+            >
+              ${() => (theme() === "dark" ? "Light Mode" : "Dark Mode")}
+            </button>
           </div>
         </header>
 
         <main class="space-y-4">
-          <section class="border p-3 space-y-3">
+          <section class="border border-neutral-300 dark:border-neutral-800 p-3 space-y-3">
             <!-- Storage & Export Row -->
-            <div class="flex flex-wrap justify-between items-center gap-2 border-b pb-2">
-              <div class="flex flex-wrap items-center gap-2">
+            <div class="flex flex-wrap justify-between items-center gap-2 border-b border-neutral-300 dark:border-neutral-800 pb-2">
+              <span class="text-xs text-neutral-600 dark:text-neutral-400">
+                ${() => `Storage: ${storageBackend()}`}
+              </span>
+              <div class="flex flex-wrap gap-2">
                 <button
                   type="button"
-                  onClick=${(_e) => linkDiskFolder()}
-                  class="border px-2 py-1"
+                  onClick=${(_e) => syncWikiOnly()}
+                  disabled=${() => !pyReady() || syncStatus.running}
+                  class=${`${btnCls} px-2 py-1`}
                 >
-                  Link Disk Folder
+                  Sync Wiki
                 </button>
-                <span class="text-xs">
-                  ${() =>
-                    diskFolderName()
-                      ? `Storage: ${diskFolderName()} + ${storageBackend()}`
-                      : `Storage: ${storageBackend()}`}
-                </span>
-              </div>
-              <div class="flex flex-wrap gap-2">
                 <button
                   type="button"
                   onClick=${(_e) => exportCsv()}
                   disabled=${() => !pyReady()}
-                  class="border px-2 py-1 disabled:opacity-40"
+                  class=${`${btnCls} px-2 py-1`}
                 >
                   Export CSV
                 </button>
@@ -1947,7 +3272,7 @@ vault = WildlifeVault()
                   type="button"
                   onClick=${(_e) => exportSqlite()}
                   disabled=${() => !pyReady()}
-                  class="border px-2 py-1 disabled:opacity-40"
+                  class=${`${btnCls} px-2 py-1`}
                 >
                   Export SQLite
                 </button>
@@ -1955,7 +3280,7 @@ vault = WildlifeVault()
                   type="button"
                   onClick=${(_e) => resetFirehoseCursor()}
                   disabled=${() => !pyReady()}
-                  class="border px-2 py-1 disabled:opacity-40"
+                  class=${`${btnCls} px-2 py-1`}
                 >
                   Reset Cursor
                 </button>
@@ -1963,7 +3288,7 @@ vault = WildlifeVault()
                   type="button"
                   onClick=${(_e) => clearVault()}
                   disabled=${() => !pyReady() || syncStatus.running}
-                  class="border px-2 py-1 disabled:opacity-40"
+                  class=${`${btnCls} px-2 py-1`}
                 >
                   Clear Vault
                 </button>
@@ -1975,7 +3300,7 @@ vault = WildlifeVault()
               <div class="flex flex-wrap items-center gap-2">
                 <label>Mode:
                   <select
-                    class="border p-1"
+                    class=${`${inputCls} p-1`}
                     value=${() => syncConfig.mode}
                     onChange=${(e) => setSyncConfig((d) => { d.mode = e.currentTarget.value; })}
                   >
@@ -1989,14 +3314,14 @@ vault = WildlifeVault()
                     type="number"
                     min="1"
                     max="200"
-                    class="border p-1 w-16"
+                    class=${`${inputCls} p-1 w-16`}
                     value=${() => syncConfig.per_species}
                     onInput=${(e) => setSyncConfig((d) => { d.per_species = parseInt(e.currentTarget.value, 10) || 2; })}
                   />
                 </label>
                 <label>Size:
                   <select
-                    class="border p-1"
+                    class=${`${inputCls} p-1`}
                     value=${() => syncConfig.image_size}
                     onChange=${(e) => setSyncConfig((d) => { d.image_size = e.currentTarget.value; })}
                   >
@@ -2012,7 +3337,7 @@ vault = WildlifeVault()
                     type="number"
                     min="1"
                     max="48"
-                    class="border p-1 w-14"
+                    class=${`${inputCls} p-1 w-14`}
                     value=${() => syncConfig.workers}
                     onInput=${(e) => setSyncConfig((d) => { d.workers = parseInt(e.currentTarget.value, 10) || 24; })}
                   />
@@ -2024,6 +3349,13 @@ vault = WildlifeVault()
                     onChange=${(e) => setSyncConfig((d) => { d.s3_only = e.currentTarget.checked; })}
                   /> S3 only (CORS)
                 </label>
+                <label>
+                  <input
+                    type="checkbox"
+                    checked=${() => syncConfig.fetch_wiki}
+                    onChange=${(e) => setSyncConfig((d) => { d.fetch_wiki = e.currentTarget.checked; })}
+                  /> Embed Wikipedia
+                </label>
               </div>
 
               <div class="flex gap-2">
@@ -2031,7 +3363,7 @@ vault = WildlifeVault()
                   type="button"
                   onClick=${(_e) => startSync()}
                   disabled=${() => !pyReady() || syncStatus.running}
-                  class="border px-3 py-1 font-medium disabled:opacity-40"
+                  class=${`${btnCls} px-3 py-1 font-medium`}
                 >
                   Start Sync
                 </button>
@@ -2039,7 +3371,7 @@ vault = WildlifeVault()
                   type="button"
                   onClick=${(_e) => stopSync()}
                   disabled=${() => !syncStatus.running}
-                  class="border px-3 py-1 disabled:opacity-40"
+                  class=${`${btnCls} px-3 py-1`}
                 >
                   Stop
                 </button>
@@ -2047,16 +3379,16 @@ vault = WildlifeVault()
             </div>
 
             <!-- Advanced Parameters -->
-            <details class="border-t pt-2 text-xs space-y-2">
+            <details class="border-t border-neutral-300 dark:border-neutral-800 pt-2 text-xs space-y-2">
               <summary class="cursor-pointer font-medium">More Options &amp; Parameters</summary>
               <div class="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2">
                 <!-- Observation & Taxon Filters -->
-                <div class="border p-2 space-y-2">
+                <div class="border border-neutral-300 dark:border-neutral-800 p-2 space-y-2">
                   <div class="font-bold">Taxonomic &amp; Observation Filters</div>
                   <div class="flex flex-wrap gap-2">
                     <label>Quality:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.quality_grade}
                         onChange=${(e) => setSyncConfig((d) => { d.quality_grade = e.currentTarget.value; })}
                       >
@@ -2067,7 +3399,7 @@ vault = WildlifeVault()
                     </label>
                     <label>Rank:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.rank}
                         onChange=${(e) => setSyncConfig((d) => { d.rank = e.currentTarget.value; })}
                       >
@@ -2078,7 +3410,7 @@ vault = WildlifeVault()
                     </label>
                     <label>Origin:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.origin_filter}
                         onChange=${(e) => setSyncConfig((d) => { d.origin_filter = e.currentTarget.value; })}
                       >
@@ -2090,7 +3422,7 @@ vault = WildlifeVault()
                     </label>
                     <label>Obs Sort:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.obs_order_by}
                         onChange=${(e) => setSyncConfig((d) => { d.obs_order_by = e.currentTarget.value; })}
                       >
@@ -2105,7 +3437,7 @@ vault = WildlifeVault()
                     <label>Date From:
                       <input
                         type="date"
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.date_from}
                         onInput=${(e) => setSyncConfig((d) => { d.date_from = e.currentTarget.value; })}
                       />
@@ -2113,7 +3445,7 @@ vault = WildlifeVault()
                     <label>To:
                       <input
                         type="date"
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.date_to}
                         onInput=${(e) => setSyncConfig((d) => { d.date_to = e.currentTarget.value; })}
                       />
@@ -2147,12 +3479,12 @@ vault = WildlifeVault()
                 </div>
 
                 <!-- Geography & Crawler Tuning -->
-                <div class="border p-2 space-y-2">
+                <div class="border border-neutral-300 dark:border-neutral-800 p-2 space-y-2">
                   <div class="font-bold">Geography &amp; Crawler Limits</div>
                   <div class="flex flex-wrap gap-2 items-center">
                     <label>Geo Mode:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.geo_mode}
                         onChange=${(e) => setSyncConfig((d) => { d.geo_mode = e.currentTarget.value; })}
                       >
@@ -2162,7 +3494,7 @@ vault = WildlifeVault()
                     </label>
                     <label>License:
                       <select
-                        class="border p-1"
+                        class=${`${inputCls} p-1`}
                         value=${() => syncConfig.license_filter}
                         onChange=${(e) => setSyncConfig((d) => { d.license_filter = e.currentTarget.value; })}
                       >
@@ -2197,7 +3529,7 @@ vault = WildlifeVault()
                         <input
                           type="number"
                           step="0.01"
-                          class="border p-1 w-16"
+                          class=${`${inputCls} p-1 w-16`}
                           value=${() => syncConfig.bbox.swlat}
                           onInput=${(e) => setSyncConfig((d) => { d.bbox.swlat = parseFloat(e.currentTarget.value) || 32.15; })}
                         />
@@ -2206,7 +3538,7 @@ vault = WildlifeVault()
                         <input
                           type="number"
                           step="0.01"
-                          class="border p-1 w-20"
+                          class=${`${inputCls} p-1 w-20`}
                           value=${() => syncConfig.bbox.swlng}
                           onInput=${(e) => setSyncConfig((d) => { d.bbox.swlng = parseFloat(e.currentTarget.value) || -98.05; })}
                         />
@@ -2215,7 +3547,7 @@ vault = WildlifeVault()
                         <input
                           type="number"
                           step="0.01"
-                          class="border p-1 w-16"
+                          class=${`${inputCls} p-1 w-16`}
                           value=${() => syncConfig.bbox.nelat}
                           onInput=${(e) => setSyncConfig((d) => { d.bbox.nelat = parseFloat(e.currentTarget.value) || 33.50; })}
                         />
@@ -2224,7 +3556,7 @@ vault = WildlifeVault()
                         <input
                           type="number"
                           step="0.01"
-                          class="border p-1 w-20"
+                          class=${`${inputCls} p-1 w-20`}
                           value=${() => syncConfig.bbox.nelng}
                           onInput=${(e) => setSyncConfig((d) => { d.bbox.nelng = parseFloat(e.currentTarget.value) || -96.05; })}
                         />
@@ -2239,7 +3571,7 @@ vault = WildlifeVault()
                         step="0.05"
                         min="0.2"
                         max="1.2"
-                        class="border p-1 w-16"
+                        class=${`${inputCls} p-1 w-16`}
                         value=${() => syncConfig.rate_limit}
                         onInput=${(e) => setSyncConfig((d) => { d.rate_limit = parseFloat(e.currentTarget.value) || 0.85; })}
                       />
@@ -2249,7 +3581,7 @@ vault = WildlifeVault()
                         type="number"
                         min="0"
                         max="5"
-                        class="border p-1 w-12"
+                        class=${`${inputCls} p-1 w-12`}
                         value=${() => syncConfig.max_retries}
                         onInput=${(e) => setSyncConfig((d) => { d.max_retries = parseInt(e.currentTarget.value, 10) || 2; })}
                       />
@@ -2259,7 +3591,7 @@ vault = WildlifeVault()
                         type="number"
                         min="1"
                         max="2000"
-                        class="border p-1 w-16"
+                        class=${`${inputCls} p-1 w-16`}
                         value=${() => syncConfig.max_firehose_pages}
                         onInput=${(e) => setSyncConfig((d) => { d.max_firehose_pages = parseInt(e.currentTarget.value, 10) || 200; })}
                       />
@@ -2268,7 +3600,7 @@ vault = WildlifeVault()
                       <input
                         type="number"
                         min="0"
-                        class="border p-1 w-20"
+                        class=${`${inputCls} p-1 w-20`}
                         value=${() => syncConfig.max_session_images}
                         onInput=${(e) => setSyncConfig((d) => { d.max_session_images = parseInt(e.currentTarget.value, 10) || 0; })}
                       />
@@ -2296,13 +3628,13 @@ vault = WildlifeVault()
             </details>
 
             <!-- Progress -->
-            <div class="w-full border h-2">
+            <div class="w-full border border-neutral-300 dark:border-neutral-700 h-2">
               <div
-                class="bg-black h-2"
+                class="bg-neutral-900 dark:bg-neutral-200 h-2 transition-all"
                 style=${() => `width: ${progressPct()}%`}
               ></div>
             </div>
-            <div class="text-xs font-mono truncate">${syncStatusLine}</div>
+            <div class="text-xs font-mono truncate text-neutral-700 dark:text-neutral-300">${syncStatusLine}</div>
           </section>
 
           <!-- Search, Filter & Sort -->
@@ -2310,12 +3642,12 @@ vault = WildlifeVault()
             <input
               type="text"
               placeholder="Search common or scientific name..."
-              class="border p-1.5 flex-1 min-w-[200px]"
+              class=${`${inputCls} p-1.5 flex-1 min-w-[200px]`}
               value=${searchInput}
               onInput=${(e) => setSearchInput(e.currentTarget.value)}
             />
             <select
-              class="border p-1.5"
+              class=${`${inputCls} p-1.5`}
               value=${taxonFilter}
               onChange=${(e) => setTaxonFilter(e.currentTarget.value)}
             >
@@ -2331,7 +3663,7 @@ vault = WildlifeVault()
               <option value="Animalia" selected=${() => taxonFilter() === "Animalia"}>Other Animalia</option>
             </select>
             <select
-              class="border p-1.5"
+              class=${`${inputCls} p-1.5`}
               value=${sortBy}
               onChange=${(e) => setSortBy(e.currentTarget.value)}
             >
@@ -2341,7 +3673,7 @@ vault = WildlifeVault()
               <option value="sci_asc" selected=${() => sortBy() === "sci_asc"}>Sort: Scientific Name</option>
             </select>
             <select
-              class="border p-1.5"
+              class=${`${inputCls} p-1.5`}
               value=${pageSize}
               onChange=${(e) => setPageSize(parseInt(e.currentTarget.value, 10) || 48)}
             >
@@ -2362,7 +3694,7 @@ vault = WildlifeVault()
           <Show
             when=${() => speciesState.items.length > 0}
             fallback=${() => tpl`
-              <p class="py-8 text-center">
+              <p class="py-8 text-center text-neutral-600 dark:text-neutral-400">
                 ${() =>
                   syncStatus.running
                     ? "Syncing Tarrant County wildlife..."
@@ -2375,9 +3707,9 @@ vault = WildlifeVault()
                 ${(sp, _i) => tpl`
                   <div
                     onClick=${(_e) => openDetail(sp.taxon_id)}
-                    class="border p-2 cursor-pointer flex flex-col justify-between gap-2"
+                    class="border border-neutral-300 dark:border-neutral-800 hover:border-neutral-500 dark:hover:border-neutral-600 p-2 cursor-pointer flex flex-col justify-between gap-2 bg-white dark:bg-neutral-950"
                   >
-                    <div class="h-36 flex items-center justify-center overflow-hidden border-b pb-1">
+                    <div class="h-36 flex items-center justify-center overflow-hidden border-b border-neutral-200 dark:border-neutral-800 pb-1 bg-neutral-100 dark:bg-neutral-900">
                       <${VaultImage}
                         photoId=${() => sp.sample_photo_id}
                         fallbackUrl=${() => sp.default_photo_url}
@@ -2386,12 +3718,15 @@ vault = WildlifeVault()
                     </div>
                     <div>
                       <div class="font-bold truncate">${() => sp.common_name || sp.scientific_name}</div>
-                      <div class="text-xs italic truncate">${() => sp.scientific_name}</div>
-                      <div class="text-xs pt-1">
+                      <div class="text-xs italic truncate text-neutral-700 dark:text-neutral-300">${() => sp.scientific_name}</div>
+                      <Show when=${() => sp.wiki_description}>
+                        <div class="text-xs text-neutral-600 dark:text-neutral-400 truncate">${() => sp.wiki_description}</div>
+                      </Show>
+                      <div class="text-xs pt-1 text-neutral-600 dark:text-neutral-400">
                         ${() =>
                           `${sp.iconic_taxon} • ${sp.local_image_count} saved / ${sp.observation_count.toLocaleString()} obs${
                             sp.sample_photo_id ? " (local)" : ""
-                          }`}
+                          }${sp.wiki_status === "completed" ? " • Wiki" : ""}`}
                       </div>
                     </div>
                   </div>
@@ -2401,7 +3736,7 @@ vault = WildlifeVault()
           </Show>
 
           <!-- Infinite Scroll Sentinel & Status -->
-          <div id="scroll-sentinel" class="flex flex-wrap justify-center items-center gap-3 py-4 text-xs">
+          <div id="scroll-sentinel" class="flex flex-wrap justify-center items-center gap-3 py-4 text-xs text-neutral-600 dark:text-neutral-400">
             <Show when=${() => speciesState.items.length > 0}>
               <span>
                 ${() =>
@@ -2414,7 +3749,7 @@ vault = WildlifeVault()
                 <button
                   type="button"
                   onClick=${(_e) => loadMoreSpecies()}
-                  class="border px-2 py-1"
+                  class=${`${btnCls} px-2 py-1 text-neutral-900 dark:text-neutral-100`}
                 >
                   Load more
                 </button>
@@ -2423,7 +3758,7 @@ vault = WildlifeVault()
                 <button
                   type="button"
                   onClick=${(_e) => window.scrollTo({ top: 0, behavior: "smooth" })}
-                  class="border px-2 py-1"
+                  class=${`${btnCls} px-2 py-1 text-neutral-900 dark:text-neutral-100`}
                 >
                   Top
                 </button>
@@ -2435,49 +3770,133 @@ vault = WildlifeVault()
         <Show when=${() => detailSpecies()}>
           ${(sp) => tpl`
             <div
-              class="fixed inset-0 bg-black/50 flex items-center justify-center p-4 z-50"
+              class="fixed inset-0 bg-black/60 dark:bg-black/80 flex items-center justify-center p-4 z-50"
               onClick=${(e) => {
                 if (e.target === e.currentTarget) setDetailSpecies(null);
               }}
             >
-              <div class="bg-white border p-4 max-w-4xl w-full max-h-[90vh] overflow-y-auto space-y-3">
-                <div class="flex justify-between items-start border-b pb-2">
+              <div class="bg-white dark:bg-neutral-950 border border-neutral-300 dark:border-neutral-700 p-4 max-w-4xl w-full max-h-[90vh] overflow-y-auto space-y-3">
+                <div class="flex justify-between items-start border-b border-neutral-300 dark:border-neutral-800 pb-2 gap-2">
                   <div>
                     <h2 class="text-base font-bold">${() => sp().common_name || sp().scientific_name}</h2>
-                    <p class="text-xs italic">
+                    <p class="text-xs italic text-neutral-700 dark:text-neutral-300">
                       ${() => `${sp().scientific_name} (${sp().iconic_taxon}, ${sp().rank || ""})`}
                     </p>
+                    <Show when=${() => sp().wiki?.wiki_description}>
+                      <p class="text-xs text-neutral-600 dark:text-neutral-400 mt-0.5">${() => sp().wiki.wiki_description}</p>
+                    </Show>
                   </div>
                   <button
                     type="button"
                     onClick=${(_e) => setDetailSpecies(null)}
-                    class="border px-2 py-0.5"
+                    class=${`${btnCls} px-2 py-0.5 shrink-0`}
                   >
                     Close
                   </button>
                 </div>
 
-                <div class="text-xs flex flex-wrap gap-3">
+                <div class="text-xs flex flex-wrap items-center gap-3">
                   <span>
                     DFW Observations: <strong>${() => sp().observation_count.toLocaleString()}</strong>
                   </span>
-                  <Show when=${() => sp().wikipedia_url}>
+                  <span>
+                    Local Images: <strong>${() => sp().local_image_count}</strong>
+                  </span>
+                  <Show when=${() => sp().wiki?.wiki_page_url || sp().wikipedia_url}>
                     ${(wikiUrl) => tpl`
-                      <a href=${wikiUrl} target="_blank" rel="noreferrer" class="underline">Wikipedia</a>
+                      <a href=${wikiUrl} target="_blank" rel="noreferrer" class="underline">Open on Wikipedia ↗</a>
                     `}
+                  </Show>
+                  <button
+                    type="button"
+                    onClick=${(_e) => fetchWikiForDetail(sp().taxon_id, true)}
+                    disabled=${wikiLoading}
+                    class=${`${btnCls} px-2 py-0.5`}
+                  >
+                    ${() => (wikiLoading() ? "Loading Wiki..." : "Refresh Wiki")}
+                  </button>
+                </div>
+
+                <!-- Embedded Wikipedia Article Panel -->
+                <div class="border border-neutral-300 dark:border-neutral-800 p-3 space-y-2 bg-neutral-50 dark:bg-neutral-900">
+                  <div class="flex flex-wrap justify-between items-baseline gap-2 border-b border-neutral-300 dark:border-neutral-800 pb-1">
+                    <span class="font-bold text-xs">
+                      ${() =>
+                        sp().wiki?.wiki_title
+                          ? `Wikipedia: ${sp().wiki.wiki_title}`
+                          : "Wikipedia Reference"}
+                    </span>
+                    <span class="text-[11px] text-neutral-600 dark:text-neutral-400">
+                      ${() => {
+                        if (wikiLoading()) return "Saving Wikipedia article to IndexedDB...";
+                        if (!sp().wiki) return "Not cached yet";
+                        if (sp().wiki.status === "not_found") return "Article not found";
+                        return sp().wiki.has_full
+                          ? "Full article saved in IndexedDB (CC BY-SA)"
+                          : "Summary saved in IndexedDB (CC BY-SA)";
+                      }}
+                    </span>
+                  </div>
+
+                  <Show
+                    when=${() => sp().wiki?.status === "completed"}
+                    fallback=${() => tpl`
+                      <p class="text-xs text-neutral-600 dark:text-neutral-400">
+                        ${() =>
+                          wikiLoading()
+                            ? "Loading Wikipedia article..."
+                            : sp().wiki?.status === "not_found"
+                              ? "No matching Wikipedia article was found for this taxon."
+                              : "Click Refresh Wiki to fetch Wikipedia details."}
+                      </p>
+                    `}
+                  >
+                    <div class="space-y-2">
+                      <div class="flex flex-col sm:flex-row gap-3">
+                        <Show when=${() => sp().wiki?.wiki_thumbnail_url}>
+                          <div class="w-28 h-28 border border-neutral-300 dark:border-neutral-700 shrink-0 bg-white dark:bg-neutral-950 overflow-hidden flex items-center justify-center">
+                            <${VaultImage}
+                              wikiTaxonId=${() => sp().taxon_id}
+                              fallbackUrl=${() => sp().wiki?.wiki_thumbnail_url}
+                              class="w-full h-full object-cover"
+                            />
+                          </div>
+                        </Show>
+                        <div class="text-xs leading-relaxed">
+                          <${WikiHtml}
+                            html=${() => sp().wiki?.wiki_lead_html || plainTextToHtml(sp().wiki?.wiki_lead)}
+                          />
+                        </div>
+                      </div>
+
+                      <Show when=${() => (sp().wiki?.sections || []).length > 0}>
+                        <div class="space-y-1.5 pt-1">
+                          <For each=${() => sp().wiki?.sections || []}>
+                            ${(sec, _i) => tpl`
+                              <details class="border border-neutral-300 dark:border-neutral-800 bg-white dark:bg-neutral-950 p-2">
+                                <summary class="cursor-pointer font-medium text-xs">${sec.title}</summary>
+                                <div class="mt-2 text-xs leading-relaxed">
+                                  <${WikiHtml} html=${() => legacySectionToHtml(sec)} />
+                                </div>
+                              </details>
+                            `}
+                          </For>
+                        </div>
+                      </Show>
+                    </div>
                   </Show>
                 </div>
 
                 <div class="grid grid-cols-2 sm:grid-cols-3 gap-2">
                   <For each=${() => sp().images}>
                     ${(img, _i) => tpl`
-                      <div class="border p-1">
+                      <div class="border border-neutral-300 dark:border-neutral-800 p-1 bg-neutral-50 dark:bg-neutral-900">
                         <${VaultImage}
                           photoId=${() => (img.status === "completed" ? img.photo_id : null)}
                           fallbackUrl=${() => img.source_url}
                           class="w-full h-36 object-cover"
                         />
-                        <div class="text-xs pt-1 truncate">
+                        <div class="text-xs pt-1 truncate text-neutral-600 dark:text-neutral-400">
                           ${() => `[${img.status}] ${img.license_code}`}
                         </div>
                       </div>
@@ -2495,10 +3914,10 @@ vault = WildlifeVault()
       () => tpl`
         <Errored
           fallback=${(err, reset) => tpl`
-            <div class="border p-4 space-y-2">
+            <div class="border border-neutral-300 dark:border-neutral-800 p-4 space-y-2">
               <div class="font-bold">Render Error</div>
               <pre class="text-xs whitespace-pre-wrap">${() => String(err()?.stack || err())}</pre>
-              <button type="button" onClick=${(_e) => reset()} class="border px-2 py-1">Retry</button>
+              <button type="button" onClick=${(_e) => reset()} class="border border-neutral-300 dark:border-neutral-700 px-2 py-1">Retry</button>
             </div>
           `}
         >
